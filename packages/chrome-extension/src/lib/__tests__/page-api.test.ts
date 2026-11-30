@@ -1015,6 +1015,24 @@ describe('no SDK answering (T34-E 5)', () => {
     await expectUnavailable();
   });
 
+  test('the promise form of the mocked sendMessage resolves to the reply, and to `undefined` when no listener answered', async () => {
+    const pushTo = init();
+    await pushTo.identify({ id: 'user-1' });
+    const runtime = (globalThis as any).chrome.runtime;
+    const sendMessage = runtime.sendMessage;
+
+    expect(
+      await sendMessage({ type: 'pushto:call', v: 1, method: 'getState' }),
+    ).toMatchObject({ pushto: 1, ok: true, value: { status: 'on' } });
+    // A listener got it and none answered: Chrome 151 resolved with
+    // `undefined` (README, "Observed there").
+    expect(await sendMessage({ type: 'not-for-the-sdk' })).toBeUndefined();
+
+    // The page API through that form alone: the callback is never called.
+    runtime.sendMessage = (message: unknown) => sendMessage(message);
+    expect((await pageApi.getState()).status).toBe('on');
+  });
+
   test('enableNotifications() rejects like subscribe()', async () => {
     (env.manifest as any).permissions = ['notifications'];
     const error = await rejection(pageApi.enableNotifications());

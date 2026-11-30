@@ -19,6 +19,8 @@
 //                       Without it the SDK uses the host it was built with.
 //   PUSHTO_SDK_110      optional. Path to the dist/index.js of a 1.1.0
 //                       package. Without it `npm pack` fetches it from npm.
+//                       When the package.json of that package is beside
+//                       dist/, its version must be 1.1.0.
 
 import { execFileSync } from 'node:child_process';
 import {
@@ -109,7 +111,7 @@ function fail(message) {
 
 function parse(name) {
   const match = /^(.+)-(required|optional)$/.exec(name);
-  if (!match || !WORKERS[match[1]]) {
+  if (!match || !Object.hasOwn(WORKERS, match[1])) {
     fail(
       `unknown variant "${name}". A variant is <worker>-<required|optional>; the workers are: ${Object.keys(WORKERS).join(', ')}.`,
     );
@@ -163,7 +165,34 @@ function sdk110() {
     if (!existsSync(given)) {
       fail(`PUSHTO_SDK_110 points to ${given}, which does not exist.`);
     }
-    return { path: given, label: `1.1.0 (file given in PUSHTO_SDK_110)` };
+    // The package's own package.json, when the file is laid out as in the
+    // package: <package>/dist/index.js.
+    const packageJson = join(dirname(given), '..', 'package.json');
+    if (!existsSync(packageJson)) {
+      return {
+        path: given,
+        label: '1.1.0 (file given in PUSHTO_SDK_110, version not checked)',
+      };
+    }
+    let version;
+    try {
+      ({ version } = JSON.parse(readFileSync(packageJson, 'utf8')));
+    } catch (error) {
+      console.warn(
+        `make.mjs: could not read the version in ${packageJson} (${String(error?.message).split('\n')[0]}); PUSHTO_SDK_110 is used without that check.`,
+      );
+      return {
+        path: given,
+        label:
+          '1.1.0 (file given in PUSHTO_SDK_110, version not checked: its package.json could not be read)',
+      };
+    }
+    if (version !== '1.1.0') {
+      fail(
+        `PUSHTO_SDK_110 points to a file of version ${version} (${packageJson}), not 1.1.0.`,
+      );
+    }
+    return { path: given, label: '1.1.0 (file given in PUSHTO_SDK_110)' };
   }
   const dir = join(cache, 'sdk-1.1.0');
   const path = join(dir, 'package', 'dist', 'index.js');
@@ -233,6 +262,9 @@ function build(variant, key, apiBaseUrl, branchLabel) {
   } else if (variant.sdk === '1.1.0') {
     const old = sdk110();
     if (!old) {
+      // The folder an earlier run built must not stay loadable as if this
+      // run had built it. Only ever a folder this script wrote.
+      rmSync(join(out, variant.name), { recursive: true, force: true });
       return undefined;
     }
     sdkLabel = old.label;

@@ -115,8 +115,13 @@
   // Into the harness's log too, which the extension's pages show.
   try {
     const t = Date.now();
+    // Once per script load, at the end of the key: two tabs that log in the
+    // same millisecond cannot overwrite each other, and the keys still sort
+    // by time.
+    const context = crypto.randomUUID();
+    const key = `smoke_log:${String(t).padStart(15, '0')}:00000:content script:${context}`;
     await chrome.storage.local.set({
-      [`smoke_log:${String(t).padStart(15, '0')}:00000:content script`]: {
+      [key]: {
         t,
         from: 'content script',
         text: `${results.map(([what, code]) => `${what}: ${code}`).join(' || ')} || ${verdict}`,

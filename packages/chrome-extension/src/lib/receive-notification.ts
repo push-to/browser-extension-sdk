@@ -43,6 +43,10 @@ export class ReceiveNotification {
   private readonly onPush = (event: PushEvent) =>
     this.handlePushNotification(event);
   private readonly onActionClicked = () => void clearBadge();
+  // Each set only once its add has returned: a later `initialize` adds the
+  // one whose add threw.
+  private pushListenerAdded = false;
+  private actionListenerAdded = false;
 
   private constructor() {}
 
@@ -64,8 +68,7 @@ export class ReceiveNotification {
    * registered then.
    */
   public static initialize(settings: ReceiveNotificationSettings) {
-    const first = !this.instance;
-    if (first) {
+    if (!this.instance) {
       this.instance = new ReceiveNotification();
     }
     // What the listeners read, before any of them is added: if adding one
@@ -75,16 +78,23 @@ export class ReceiveNotification {
     this.instance.failed = settings.failed === true;
     PushNotificationEvents.instance.configure(settings.api);
 
-    if (first) {
-      self.addEventListener('push', this.instance.onPush);
-      // Absent when the manifest has no `action` key.
-      chrome.action?.onClicked?.addListener(this.instance.onActionClicked);
-    }
-
     // The alarm listener and the chrome.notifications ones, at top-level SW
     // startup: a worker woken solely by an alarm or a notification click has
     // to have them by the time the event is dispatched.
     this.attachNotificationListeners();
+
+    // Each added once per worker. These two come last: an add that threw is
+    // tried again by every later call, and one that keeps throwing must not
+    // keep the listeners above from being added.
+    if (!this.instance.pushListenerAdded) {
+      self.addEventListener('push', this.instance.onPush);
+      this.instance.pushListenerAdded = true;
+    }
+    if (!this.instance.actionListenerAdded) {
+      // Absent when the manifest has no `action` key.
+      chrome.action?.onClicked?.addListener(this.instance.onActionClicked);
+      this.instance.actionListenerAdded = true;
+    }
 
     return this.instance;
   }

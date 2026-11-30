@@ -12,9 +12,9 @@ import { CONFIG } from './config.js';
 
 if (!CONFIG.apiKey) {
   console.log(
-    '[PT-Q5] No API key set: background.js loaded and the SW registered ' +
-      'correctly (top-level init did not throw), but registerPushSubscription() ' +
-      'was skipped. Export PUSHTO_BROWSER_KEY and run make.mjs again. See STEPS.md.',
+    '[PT-Q5] No API key set: the worker script loaded, but the SDK was not ' +
+      'constructed and nothing was registered. Export PUSHTO_BROWSER_KEY and ' +
+      'run make.mjs again. See STEPS.md.',
   );
 } else {
   // Top-level, synchronous init — required by the SDK (see README): MV3 only

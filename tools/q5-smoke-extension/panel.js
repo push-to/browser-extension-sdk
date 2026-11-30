@@ -237,7 +237,9 @@ chrome.windows
   .catch(() => undefined);
 
 $('openOptions').addEventListener('click', () =>
-  chrome.runtime.openOptionsPage(),
+  chrome.runtime
+    .openOptionsPage()
+    .catch((error) => say(`openOptionsPage failed: ${error?.message}`)),
 );
 $('openSidePanel').addEventListener('click', () => {
   // `sidePanel.open` needs the click, so nothing is awaited before it.

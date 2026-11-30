@@ -11,6 +11,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { PushNotificationStorage } from '../push-notification-storage';
 import { PushNotifications } from '../pushto-chrome-extension';
 import { notificationStatus } from '../status';
 import {
@@ -98,8 +99,26 @@ describe('the mapping (T34-C 1)', () => {
     }
   });
 
+  test('rule 1: a delivery gate closed by an opt-out is `off` too, whatever else holds', () => {
+    // `getState()` reads the opt-out before the gate: an `unsubscribe()` in
+    // between gives `optedOut: false` with the gate closed for it.
+    for (const permissionGranted of [true, false]) {
+      for (const covered of [true, false]) {
+        expect(
+          notificationStatus({
+            optedOut: false,
+            permissionGranted,
+            deliveryBlocked: 'opted_out',
+            covered,
+          }),
+        ).toBe('off');
+      }
+    }
+  });
+
   test('rule 2: without the permission, `permission_required`', () => {
-    for (const deliveryBlocked of BLOCKS) {
+    // A gate closed by an opt-out is rule 1's.
+    for (const deliveryBlocked of BLOCKS.filter((b) => b !== 'opted_out')) {
       for (const covered of [true, false]) {
         expect(
           notificationStatus({
@@ -334,6 +353,24 @@ describe('opt-out and permission (T34-C 5)', () => {
       status: 'off',
       permission: 'missing',
     });
+  });
+
+  test('an unsubscribe() between the reads of getState() is `off`, not `on` with delivery held for the opt-out', async () => {
+    const pushTo = init();
+    await pushTo.identify({ id: 'user-1' });
+    // Once, right before getState() reads the delivery gate.
+    const deliveryBlock = PushNotificationStorage.deliveryBlock;
+    (PushNotificationStorage as any).deliveryBlock = async () => {
+      (PushNotificationStorage as any).deliveryBlock = deliveryBlock;
+      await pushTo.unsubscribe();
+      return deliveryBlock.call(PushNotificationStorage);
+    };
+
+    const state = await pushTo.getState();
+
+    expect(state.optedOut).toBe(false);
+    expect(state.deliveryBlocked).toBe('opted_out');
+    expect(state.status).toBe('off');
   });
 
   test('a removed permission is `permission_required`; after a new grant `pending`, then `on` once the SDK has registered', async () => {

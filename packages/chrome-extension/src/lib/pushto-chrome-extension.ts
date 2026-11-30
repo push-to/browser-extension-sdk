@@ -156,7 +156,9 @@ export class PushNotifications {
         );
         // The listeners that were added read the settings above. Once more,
         // for an instance that could not start; this also adds the ones the
-        // failure kept from being added.
+        // failure kept from being added, and tries again the `push` or
+        // `action.onClicked` listener whose add threw (if that throws again,
+        // the next construction tries it once more).
         try {
           this.addListeners(undefined);
         } catch {
@@ -206,12 +208,20 @@ export class PushNotifications {
    * reported or registered.
    */
   private addListeners(settings: Settings | undefined) {
-    ReceiveNotification.initialize({
-      // No client, no feedback.
-      api: settings?.api.enabled ? settings.api : undefined,
-      defaultNotificationIcon: settings?.defaultNotificationIcon,
-      failed: settings === undefined,
-    });
+    // `initialize` tries again, on every call, an add of its own that threw.
+    // One that throws again must not keep the listeners below from being
+    // added: its error is thrown once they are.
+    let receiveFailure: { error: unknown } | undefined;
+    try {
+      ReceiveNotification.initialize({
+        // No client, no feedback.
+        api: settings?.api.enabled ? settings.api : undefined,
+        defaultNotificationIcon: settings?.defaultNotificationIcon,
+        failed: settings === undefined,
+      });
+    } catch (error) {
+      receiveFailure = { error };
+    }
 
     // `notifications` was granted: `permissions.onAdded` says so (`grant`),
     // and so does the message a page of the extension sends after
@@ -265,6 +275,10 @@ export class PushNotifications {
       () => void this.sync('alarm'),
       settings?.identity !== undefined,
     );
+
+    if (receiveFailure) {
+      throw receiveFailure.error;
+    }
   }
 
   /**
@@ -372,10 +386,8 @@ export class PushNotifications {
    * that later call; if the SDK was constructed again instead, it rejects
    * with `identity_unavailable` and `details.reason: 'superseded'`.
    */
-  public subscribe(): Promise<RegistrationResult> {
-    return Promise.resolve().then(() =>
-      this.started().subscribe(this.getExtensionUrl()),
-    );
+  public async subscribe(): Promise<RegistrationResult> {
+    return this.started().subscribe(this.getExtensionUrl());
   }
 
   /**

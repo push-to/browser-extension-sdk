@@ -2019,3 +2019,84 @@ describe('item 14: an automatic registration the worker does not live to finish 
     expect(registrations().length).toBe(1);
   });
 });
+
+describe('subscribe() takes its turn in the queue when it is called, as the other calls do', () => {
+  const VARIANTS = [
+    { name: 'without the identity option', identity: false },
+    { name: 'with the identity option', identity: true },
+  ];
+
+  /**
+   * Registered for alice, and that registration over 24 hours old: the
+   * subscribe() below registers again (with the identity option, it asks
+   * the callback), so it has something to do in its turn.
+   */
+  async function registeredForAlice(identity: boolean) {
+    let pushTo: PushNotifications;
+    if (identity) {
+      pushTo = init({
+        identity: application(() => ({ id: 'alice' })).identity,
+      });
+      await settle();
+    } else {
+      pushTo = init();
+      await pushTo.identify({ id: 'alice' });
+    }
+    expect(registrations().length).toBe(1);
+    env.storage['pt_registration'].registeredAt -= 25 * HOUR;
+    return pushTo;
+  }
+
+  for (const variant of VARIANTS) {
+    test(`${variant.name}: subscribe(); unsubscribe(); in one tick ends opted out, and nothing is registered after the opt-out`, async () => {
+      const pushTo = await registeredForAlice(variant.identity);
+
+      const subscribed = pushTo.subscribe();
+      const unsubscribed = pushTo.unsubscribe();
+      await subscribed;
+      await unsubscribed;
+      await settle();
+
+      const removal = env.fetchCalls.findIndex(
+        (c) => c.method === 'DELETE' && c.path === '/v1/subscriptions',
+      );
+      expect(removal).toBeGreaterThanOrEqual(0);
+      expect(
+        env.fetchCalls
+          .slice(removal)
+          .filter((c) => c.method === 'POST' && c.path === '/v1/subscriptions'),
+      ).toEqual([]);
+      expect(env.storage['pt_optedOut']).toBe(true);
+      expect(env.subscription).toBeNull();
+      expect(await pushTo.getState()).toMatchObject({
+        status: 'off',
+        optedOut: true,
+        subscribed: false,
+        registered: false,
+      });
+      await push(1);
+      expect(shown(1)).toBe(false);
+    });
+
+    test(`${variant.name}: unsubscribe(); subscribe(); in one tick ends opted in and registered`, async () => {
+      const pushTo = await registeredForAlice(variant.identity);
+
+      const unsubscribed = pushTo.unsubscribe();
+      const subscribed = pushTo.subscribe();
+      await unsubscribed;
+      expect((await subscribed).status).toBe('registered');
+      await settle();
+
+      expect('pt_optedOut' in env.storage).toBe(false);
+      expect(await pushTo.getState()).toMatchObject({
+        status: 'on',
+        optedOut: false,
+        subscribed: true,
+        registered: true,
+        externalId: 'alice',
+      });
+      await push(1);
+      expect(shown(1)).toBe(true);
+    });
+  }
+});

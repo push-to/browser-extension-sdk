@@ -114,8 +114,12 @@ export function identityChanged(): Promise<RegistrationResult> {
  * which the SDK there takes as `chrome.permissions.onAdded`: it registers,
  * with the identity it was last given, or with the answer of the `identity`
  * callback when the worker has that option (not before the time a failed
- * attempt set for the next one). The SDK accepts the message from a page of
- * the extension only. A failure to send it is ignored.
+ * attempt set for the next one). Without that option there is one
+ * exception: after a browser restart, an identity given with more than an
+ * id (`hash`, `email`, …) is not registered until the application's own
+ * `identify` call at startup has given those fields again. The SDK accepts
+ * the message from a page of the extension only. A failure to send it is
+ * ignored.
  */
 export function requestNotificationPermission(): Promise<boolean> {
   // The executor runs at once, so the request is made before this returns;

@@ -671,7 +671,10 @@ export function installMocks() {
       onMessage: env.runtimeOnMessage,
       // Both forms, as in Chrome: with a callback nothing is returned, and a
       // failure is `chrome.runtime.lastError` while the callback runs;
-      // without one a promise is returned. The message is sent as
+      // without one a promise is returned, which resolves to the reply.
+      // When a listener got the message and none answered, the promise
+      // resolves to `undefined` and does not reject: that is what Chrome 151
+      // did (README, "Observed there"). The message is sent as
       // `env.pageSender`.
       sendMessage: (message: unknown, callback?: (reply?: unknown) => void) => {
         env.sentMessages.push(message);
@@ -698,8 +701,9 @@ export function installMocks() {
           return Promise.reject(new Error(text));
         }
         if (!callback) {
-          env.dispatchMessage(message, env.pageSender);
-          return Promise.resolve(undefined);
+          return env
+            .ask(message)
+            .then((reply) => (reply === NO_RESPONSE ? undefined : reply));
         }
         void env.ask(message).then((reply) => {
           if (reply === NO_RESPONSE) {

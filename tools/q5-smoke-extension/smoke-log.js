@@ -1,8 +1,9 @@
 // The harness's own record, shared by the worker and the pages. It is kept in
 // chrome.storage.local so that it survives a worker that stops and a popup
 // that closes, and so that it holds what happened before DevTools was open
-// (the requests of a fresh install, for one). One key per line: two contexts
-// that write at the same moment cannot overwrite each other.
+// (the requests of a fresh install, for one). One key per line, and each
+// context ends its keys with a random part of its own: two contexts that
+// write in the same millisecond cannot overwrite each other.
 //
 // Nothing here is the SDK's: its keys start with `pt_`, these with `smoke_`.
 
@@ -10,11 +11,14 @@ const PREFIX = 'smoke_log:';
 const REQUESTS = 'smoke_requests';
 
 let sequence = 0;
+// Once per context (worker, popup, options page, side panel), at the end of
+// the key: the keys still sort by time, then by sequence.
+const CONTEXT = crypto.randomUUID();
 
 /** Adds a line. Never rejects. */
 export function logLine(from, text) {
   const t = Date.now();
-  const key = `${PREFIX}${String(t).padStart(15, '0')}:${String(sequence++).padStart(5, '0')}:${from}`;
+  const key = `${PREFIX}${String(t).padStart(15, '0')}:${String(sequence++).padStart(5, '0')}:${from}:${CONTEXT}`;
   return chrome.storage.local
     .set({ [key]: { t, from, text } })
     .catch(() => undefined);
@@ -70,8 +74,10 @@ export function formatLine({ t, from, text }) {
 /**
  * Makes the worker record every request it sends: the harness's answer to
  * "was a request made?" for the moments DevTools cannot show. The Network
- * panel of the worker's DevTools remains the reference. The call itself is
- * passed through untouched.
+ * panel of the worker's DevTools remains the reference. The caller gets what
+ * the real `fetch` gave, once the line is logged: the response, or the same
+ * error, which is still reported as unhandled when the caller does not
+ * handle it.
  */
 export function recordFetches(say) {
   const realFetch = globalThis.fetch;
@@ -91,11 +97,15 @@ export function recordFetches(say) {
       // the label is all that is lost
     }
     void countRequest();
-    const promise = realFetch.call(this, input, init);
-    promise.then(
-      (response) => say(`${label} -> ${response.status}`),
-      (error) => say(`${label} -> FAILED (${error?.name}: ${error?.message})`),
+    return realFetch.call(this, input, init).then(
+      (response) => {
+        say(`${label} -> ${response.status}`);
+        return response;
+      },
+      (error) => {
+        say(`${label} -> FAILED (${error?.name}: ${error?.message})`);
+        throw error;
+      },
     );
-    return promise;
   };
 }

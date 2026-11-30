@@ -572,7 +572,7 @@ describe('`enabled: false` writes nothing new (requirement 6)', () => {
     }
   });
 
-  test("a build with `enabled: false` and another key reports `pending`: the registration is not this configuration's", async () => {
+  test("a build with `enabled: false` and no key reports `pending`: the registration is not this configuration's", async () => {
     const app = await registeredByTheFirstBuild();
     const entry = { ...env.storage['pt_registration'] };
 

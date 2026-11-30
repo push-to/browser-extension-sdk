@@ -86,6 +86,20 @@ function invalidAnswer(answer: unknown): string | undefined {
 }
 
 /**
+ * What the callback threw or rejected with, as text for the message of
+ * `identity_unavailable`. Never throws: `String` does for a value without a
+ * prototype (`Object.create(null)`), and the caller must still get
+ * `identity_unavailable`.
+ */
+function describeRejection(error: unknown): string {
+  try {
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return 'a value that cannot be converted to a string';
+  }
+}
+
+/**
  * Calls the `identity` callback for the SDK, and keeps the one thing that
  * makes a late answer safe to drop: the generation.
  *
@@ -169,7 +183,7 @@ export class IdentitySource {
       );
       throw identityUnavailable(
         'error',
-        `The \`identity\` callback threw or rejected: ${error instanceof Error ? error.message : String(error)}`,
+        `The \`identity\` callback threw or rejected: ${describeRejection(error)}`,
       );
     } finally {
       clearTimeout(timer);

@@ -378,17 +378,16 @@ describe('a listener that cannot be added (T34-A 4)', () => {
     await expectPushShowsNothing(3);
     expect(env.fetchCalls).toEqual([]);
 
+    // The listeners added after the one that failed are in place all the
+    // same: a click on a notification an earlier worker showed is handled.
     const afterFirst = env.listenerCounts();
+    expect(afterFirst).toEqual({ ...ONE_SET_OF_LISTENERS, actionClicked: 0 });
     init();
     expect(env.listenerCounts()).toEqual(afterFirst);
 
     action.addListener = addListener;
     const valid = init();
-    for (const [kind, count] of Object.entries(env.listenerCounts())) {
-      expect(count).toBeLessThanOrEqual(
-        ONE_SET_OF_LISTENERS[kind as keyof typeof ONE_SET_OF_LISTENERS],
-      );
-    }
+    expect(env.listenerCounts()).toEqual(ONE_SET_OF_LISTENERS);
     expect((await valid.reset()).status).toBe('registered');
   });
 });

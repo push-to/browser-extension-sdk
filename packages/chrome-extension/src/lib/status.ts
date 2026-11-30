@@ -22,7 +22,9 @@ export interface StatusInput {
  * and the first that matches wins.
  *
  * 1. Opted out is `off`, also without the permission: the user's own "off"
- *    is the more useful label.
+ *    is the more useful label. So is a delivery gate that holds pushes back
+ *    for an opt-out: `getState()` reads the opt-out before the gate, and an
+ *    `unsubscribe()` in between must not give `on`.
  * 2. Without the permission, `permission_required`.
  * 3. While the delivery gate holds pushes back for a change of identity,
  *    `pending`. This comes before rule 4 because a change that is waiting
@@ -34,7 +36,7 @@ export interface StatusInput {
  *    registration was made with another API key or host.
  */
 export function notificationStatus(input: StatusInput): NotificationStatus {
-  if (input.optedOut) {
+  if (input.optedOut || input.deliveryBlocked === 'opted_out') {
     return 'off';
   }
   if (!input.permissionGranted) {

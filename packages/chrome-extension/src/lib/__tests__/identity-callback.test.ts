@@ -344,6 +344,28 @@ describe('a callback that fails (T34-D 4)', () => {
     });
   }
 
+  test('one that rejects with a value `String` cannot convert (no prototype) is identity_unavailable all the same; a string rejection stays readable', async () => {
+    const app = application();
+    const pushTo = init({ identity: app.identity });
+    await settle();
+
+    app.answer = () => Promise.reject(Object.create(null));
+    const error = await rejection(pushTo.identityChanged());
+    expect(error).toBeInstanceOf(PushToApiError);
+    expect(error).toMatchObject({
+      code: 'identity_unavailable',
+      details: { reason: 'error' },
+    });
+
+    app.answer = () => Promise.reject('no session');
+    const second = await rejection(pushTo.identityChanged());
+    expect(second).toMatchObject({
+      code: 'identity_unavailable',
+      details: { reason: 'error' },
+    });
+    expect(second.message).toContain('no session');
+  });
+
   test('later failures wait 5 minutes, 30 minutes, then 6 hours; a worker start before that time asks nobody, the alarm does; a success removes the record and the alarm', async () => {
     const app = application(() => {
       throw new Error('down');
