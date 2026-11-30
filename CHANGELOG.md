@@ -1,3 +1,14 @@
+## [1.2.0](https://github.com/push-to/browser-extension-sdk/compare/v1.1.0...v1.2.0) (2026-11-30)
+
+### Features
+
+* let the SDK keep the signed-in user registered and give pages one notification status ([cc15c5c](https://github.com/push-to/browser-extension-sdk/commit/cc15c5c97cd3aa6e84d43939583dbc5ce0d6014f))
+
+### Bug Fixes
+
+* **review:** address PR [#8](https://github.com/push-to/browser-extension-sdk/issues/8) review — keep an opt-out that follows subscribe() in the same tick, and retry a listener that could not be added ([dfa2cf4](https://github.com/push-to/browser-extension-sdk/commit/dfa2cf46da277e6e4f4bbb69ac3d0ee43d706af5))
+* **review:** address PR [#8](https://github.com/push-to/browser-extension-sdk/issues/8) second review pass — the constructor no longer throws for an error it cannot turn into text ([0e2bb1c](https://github.com/push-to/browser-extension-sdk/commit/0e2bb1cede46e80b5ef3210d424ff66dde529593))
+
 ## [1.1.0](https://github.com/push-to/browser-extension-sdk/compare/v1.0.0...v1.1.0) (2026-11-26)
 
 ### Features
