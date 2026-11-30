@@ -1,47 +1,88 @@
-// PushTo Wave 1 - Q5 real-device smoke — background service worker.
+// PushTo smoke harness: the 1.2.0 worker (STEPS.md, steps 14 to 21).
 //
-// Loads the REAL built SDK bundle (vendored from
-// packages/chrome-extension/dist/index.js at the time this harness was
-// prepared, built against PUSHTO_CORE_URL=https://api.pushto.ai — the live
-// production core, since Wave 0's broadcast correlation scheme is deployed
-// there). If the SDK source changes, rebuild it and re-copy:
-//   cd packages/chrome-extension && PUSHTO_CORE_URL=https://api.pushto.ai bunx tsup
-//   (then copy the files as in STEPS.md, step 0)
+// This file is a template. tools/q5-smoke-extension/make.mjs copies it into
+// build/<variant>/ next to the built SDK (vendor/index.js, which is
+// packages/chrome-extension/dist/index.js) and a config.js that says which
+// variant this is:
 //
-// PUSHTO_API_KEY is a PLACEHOLDER. This file must never contain a real
-// secret. Replace the placeholder locally on your machine only, and do not
-// commit that change.
-import { PushNotifications } from './vendor/pushto-chrome-extension.js';
+//   identity   the `identity` option, and no registration call of the app's
+//   disabled   the same, with `enabled: false`
+//   bad-url    the same, with an `apiBaseUrl` the SDK refuses
+//
+// It never holds a key: the browser key reaches config.js from the
+// PUSHTO_BROWSER_KEY environment variable, and config.js exists only under
+// build/, which git ignores.
+import { PushNotifications } from './vendor/index.js';
+import { CONFIG } from './config.js';
+import { logLine, recordFetches } from './smoke-log.js';
 
-const PUSHTO_API_KEY = 'REPLACE_WITH_REAL_ADMIN_API_KEY';
+const TAG = `[PT-SMOKE ${CONFIG.variant}]`;
 
-if (PUSHTO_API_KEY === 'REPLACE_WITH_REAL_ADMIN_API_KEY') {
-  console.log(
-    '[PT-Q5] No real API key set — background.js loaded and the SW registered ' +
-      'correctly (top-level init did not throw), but registerPushSubscription() ' +
-      'was skipped. Set PUSHTO_API_KEY locally to run the full flow. See STEPS.md.',
-  );
-} else {
-  // Top-level, synchronous init — required by the SDK (see README): MV3 only
-  // delivers wake events to listeners registered synchronously at worker
-  // startup.
-  const pushTo = new PushNotifications({
-    apiKey: PUSHTO_API_KEY,
-    defaultNotificationIcon: 'https://api.pushto.ai/favicon.ico',
-  });
-
-  // For the DevTools console of the service worker (STEPS.md): getState(),
-  // sendTestNotification(), identify(), reset(), unsubscribe().
-  globalThis.pushTo = pushTo;
-
-  // Anonymous + email-only (no `id`) subscriber — also exercises Wave 1 item
-  // 3.3c (core's `User.id` now optional).
-  pushTo
-    .registerPushSubscription({ email: 'wave1-q5-real-device@example.com' })
-    .then((result) =>
-      console.log('[PT-Q5] registerPushSubscription OK', result),
-    )
-    .catch((e) =>
-      console.log('[PT-Q5] registerPushSubscription FAILED:', e && e.message),
-    );
+// To the console of the worker's DevTools and to the harness's own log,
+// which the popup, the options page and the side panel show.
+function say(text) {
+  console.log(`${TAG} ${text}`);
+  void logLine('worker', text);
 }
+
+say('worker script started');
+recordFetches(say);
+
+// Plain http on a host that is not loopback: the SDK refuses it when it is
+// constructed, so nothing is ever sent to it.
+const REFUSED_API_BASE_URL = 'http://push-api.invalid';
+
+let identityCalls = 0;
+
+const options = {
+  apiKey: CONFIG.apiKey,
+  // Nobody is ever signed in, so no identity secret is needed: the SDK
+  // registers the anonymous subscriber.
+  identity: () => {
+    identityCalls += 1;
+    say(`identity callback asked (call ${identityCalls}): answering null`);
+    return null;
+  },
+};
+if (CONFIG.apiBaseUrl) {
+  options.apiBaseUrl = CONFIG.apiBaseUrl;
+}
+if (CONFIG.mode === 'disabled') {
+  options.enabled = false;
+}
+if (CONFIG.mode === 'bad-url') {
+  // With a key that is not empty, so that the URL is the one thing wrong.
+  options.apiKey = 'smoke-no-key';
+  options.apiBaseUrl = REFUSED_API_BASE_URL;
+}
+
+// Top-level and synchronous, as the SDK requires. 1.2.0 says it never throws:
+// the try is here to make the opposite unmistakable.
+let pushTo;
+try {
+  pushTo = new PushNotifications(options);
+  say('the constructor returned');
+} catch (error) {
+  say(
+    `THE CONSTRUCTOR THREW (1.2.0 says it never does): ${error?.name}: ${error?.message}`,
+  );
+}
+say('the line after the constructor ran');
+
+// For the console of the worker's DevTools: pushTo.getState(),
+// pushTo.sendTestNotification(), ...
+globalThis.pushTo = pushTo;
+
+// The harness's own listeners, added at the top level like the SDK's. They
+// only write down what Chrome reported. No `runtime.onMessage` listener is
+// added: the SDK's must be the only one that answers.
+chrome.runtime.onInstalled.addListener((details) =>
+  say(`runtime.onInstalled: ${details.reason}`),
+);
+chrome.alarms.onAlarm.addListener((alarm) => say(`alarm fired: ${alarm.name}`));
+chrome.permissions.onAdded.addListener((added) =>
+  say(`permissions.onAdded: ${JSON.stringify(added.permissions)}`),
+);
+chrome.permissions.onRemoved.addListener((removed) =>
+  say(`permissions.onRemoved: ${JSON.stringify(removed.permissions)}`),
+);

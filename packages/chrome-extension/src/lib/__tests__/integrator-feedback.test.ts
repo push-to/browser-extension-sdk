@@ -498,7 +498,11 @@ describe('registration result', () => {
 });
 
 describe('getState', () => {
-  const base = () => ({
+  const base = (status: string) => ({
+    // 1.2.0: the one value for UI; ./status.test.ts covers its rules.
+    status,
+    // 1.2.0: `false` only with the `enabled: false` option.
+    enabled: true,
     anonymousId: env.storage['pt_anonymousId'],
     apiBaseUrl: `${API_BASE_URL}/v1`,
     sdkVersion: '0.0.0-dev',
@@ -513,7 +517,7 @@ describe('getState', () => {
       subscribed: false,
       registered: false,
       optedOut: false,
-      ...base(),
+      ...base('permission_required'),
     });
     expect(state.anonymousId).toMatch(/^[0-9a-f-]{36}$/);
     expect(env.pushManagerCalls).toBe(0);
@@ -535,7 +539,7 @@ describe('getState', () => {
       optedOut: false,
       deliveryBlocked: 'identity_change_pending',
       externalId: 'user-1',
-      ...base(),
+      ...base('permission_required'),
     });
   });
 
@@ -545,7 +549,7 @@ describe('getState', () => {
       subscribed: false,
       registered: false,
       optedOut: false,
-      ...base(),
+      ...base('pending'),
     });
   });
 
@@ -567,7 +571,7 @@ describe('getState', () => {
       registeredAt: new Date(
         env.storage['pt_registration'].registeredAt,
       ).toISOString(),
-      ...base(),
+      ...base('on'),
     });
     expect(env.fetchCalls).toEqual([]);
   });
@@ -609,7 +613,7 @@ describe('getState', () => {
       optedOut: true,
       deliveryBlocked: 'opted_out',
       externalId: 'user-1',
-      ...base(),
+      ...base('off'),
     });
   });
 });
@@ -971,7 +975,16 @@ describe('page helper', () => {
     expect(publicApi.requestNotificationPermission).toBe(
       pageApi.requestNotificationPermission,
     );
-    expect(Object.keys(pageApi)).toEqual(['requestNotificationPermission']);
+    // 1.2.0: the page entry is the page API; see page-api.test.ts.
+    expect(Object.keys(pageApi).sort()).toEqual([
+      'PushToApiError',
+      'enableNotifications',
+      'getState',
+      'identityChanged',
+      'requestNotificationPermission',
+      'subscribe',
+      'unsubscribe',
+    ]);
   });
 
   test('works without a service-worker global and calls chrome.permissions.request synchronously', async () => {
@@ -2428,16 +2441,21 @@ describe('fourth review', () => {
     slowCreate(10);
 
     // Displays queued before, between and after three calls that clear.
+    const beforeTheOptOut = [
+      push(1),
+      pushTo.identify({ id: 'user-2' }),
+      push(2),
+      pushTo.reset(),
+      push(3),
+    ];
+    // `unsubscribe()` holds every push back from the call itself (1.2.0),
+    // so the first display is let past the delivery check before it.
+    await sleep(5);
+    expect(env.storage['pt_notifications']['1']).toBeDefined();
     const settled = await Promise.race([
-      Promise.all([
-        push(1),
-        pushTo.identify({ id: 'user-2' }),
-        push(2),
-        pushTo.reset(),
-        push(3),
-        pushTo.unsubscribe(),
-        push(4),
-      ]).then(() => 'settled'),
+      Promise.all([...beforeTheOptOut, pushTo.unsubscribe(), push(4)]).then(
+        () => 'settled',
+      ),
       sleep(2000).then(() => 'hung'),
     ]);
     await sleep(30);

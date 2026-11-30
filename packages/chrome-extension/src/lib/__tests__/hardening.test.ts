@@ -675,9 +675,19 @@ describe('base URL limits', () => {
     ]) {
       expect(() => resolveApiBaseUrl(bad, '')).toThrow(/apiBaseUrl/);
     }
-    expect(() => init({ apiBaseUrl: 'http://api.example.com' })).toThrow(
-      /apiBaseUrl/,
-    );
+    // 1.2.0: the constructor no longer throws, it logs the error; see
+    // constructor.test.ts.
+    const logged: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => logged.push(args);
+    try {
+      expect(() =>
+        init({ apiBaseUrl: 'http://api.example.com' }),
+      ).not.toThrow();
+    } finally {
+      console.error = originalError;
+    }
+    expect(String(logged[0][0])).toMatch(/apiBaseUrl/);
   });
 
   test('a query or fragment is refused', () => {

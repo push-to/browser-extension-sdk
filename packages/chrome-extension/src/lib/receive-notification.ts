@@ -14,11 +14,24 @@ import {
   PushNotificationEvents,
   setBadge,
 } from './push-notification-events';
-import { NormalizedNotification, PushSubscriptionOptions } from './types';
+import { NormalizedNotification } from './types';
+
+/** What the SDK's listeners read. Every construction replaces it. */
+export interface ReceiveNotificationSettings {
+  /** Posts the feedback. Without it nothing is reported. */
+  api?: ApiClient;
+  defaultNotificationIcon?: string;
+  /**
+   * `PushNotifications` could not start (see its constructor): a push that
+   * arrives shows nothing.
+   */
+  failed?: boolean;
+}
 
 export class ReceiveNotification {
   private static instance: ReceiveNotification;
   private defaultNotificationIcon?: string;
+  private failed = false;
 
   // See `display`: one notification at a time, and none while the screen is
   // being cleared. Static because `clearDisplayedNotifications` has no
@@ -30,6 +43,10 @@ export class ReceiveNotification {
   private readonly onPush = (event: PushEvent) =>
     this.handlePushNotification(event);
   private readonly onActionClicked = () => void clearBadge();
+  // Each set only once its add has returned: a later `initialize` adds the
+  // one whose add threw.
+  private pushListenerAdded = false;
+  private actionListenerAdded = false;
 
   private constructor() {}
 
@@ -50,21 +67,34 @@ export class ReceiveNotification {
    * delivers a wake event (push, alarm, notification click) to listeners
    * registered then.
    */
-  public static initialize(api: ApiClient, options: PushSubscriptionOptions) {
+  public static initialize(settings: ReceiveNotificationSettings) {
     if (!this.instance) {
       this.instance = new ReceiveNotification();
-      self.addEventListener('push', this.instance.onPush);
-      // Absent when the manifest has no `action` key.
-      chrome.action?.onClicked?.addListener(this.instance.onActionClicked);
     }
-    this.instance.defaultNotificationIcon = options.defaultNotificationIcon;
-
-    PushNotificationEvents.instance.configure(api);
+    // What the listeners read, before any of them is added: if adding one
+    // throws, the ones already in place still read these settings, and the
+    // constructor of `PushNotifications` initialises again with `failed`.
+    this.instance.defaultNotificationIcon = settings.defaultNotificationIcon;
+    this.instance.failed = settings.failed === true;
+    PushNotificationEvents.instance.configure(settings.api);
 
     // The alarm listener and the chrome.notifications ones, at top-level SW
     // startup: a worker woken solely by an alarm or a notification click has
     // to have them by the time the event is dispatched.
     this.attachNotificationListeners();
+
+    // Each added once per worker. These two come last: an add that threw is
+    // tried again by every later call, and one that keeps throwing must not
+    // keep the listeners above from being added.
+    if (!this.instance.pushListenerAdded) {
+      self.addEventListener('push', this.instance.onPush);
+      this.instance.pushListenerAdded = true;
+    }
+    if (!this.instance.actionListenerAdded) {
+      // Absent when the manifest has no `action` key.
+      chrome.action?.onClicked?.addListener(this.instance.onActionClicked);
+      this.instance.actionListenerAdded = true;
+    }
 
     return this.instance;
   }
@@ -83,6 +113,16 @@ export class ReceiveNotification {
   }
 
   private handlePushNotification(event: PushEvent) {
+    // `identify` and `reset` reject in an instance that could not start, so
+    // nothing keeps track of who is signed in: what arrives could be for a
+    // user who has signed out.
+    if (this.failed) {
+      console.warn(
+        '[PushTo] a push message arrived but PushNotifications could not start (see the error it logged when the service worker started): nothing is shown',
+      );
+      return;
+    }
+
     if (!event.data) {
       return;
     }

@@ -1,14 +1,27 @@
 declare let self: ServiceWorkerGlobalScope;
 
 import { ApiClient, PushToApiError } from './api-client';
+import { disabledError, identityUnavailable } from './errors';
 import { SDK_VERSION } from './constants';
+import {
+  AskedIdentity,
+  IdentityCallback,
+  IdentitySource,
+  RETRY_ALARM,
+  retryDelayMs,
+  retryWaitMs,
+} from './identity-source';
 import { hasNotificationsPermission } from './notification-permission';
 import {
   assertSafeId,
   identifiedId,
   PushNotificationStorage,
+  StoredRegistration,
+  StoredRegistrationAttempt,
+  StoredRegistrationError,
 } from './push-notification-storage';
 import { clearDisplayedNotifications } from './receive-notification';
+import { notificationStatus } from './status';
 import {
   PushState,
   RegisterSubscriptionBody,
@@ -163,6 +176,89 @@ function hashSubscription(subscription: SubscriptionJson): Promise<string> {
   );
 }
 
+/**
+ * Whether the cached registration covers the identity asked for: it exists,
+ * it was made for `wanted` (the user's id, or `anon:<anonymousId>`), and the
+ * browser still has the push subscription it was made for. Its age does not
+ * matter here.
+ *
+ * `wanted` is `undefined` when no identity was ever asked for: any
+ * registration counts then, one written by 1.0.0 (no external id) included.
+ * An entry without the hash of its subscription (1.0.0 again) only needs a
+ * subscription to exist.
+ *
+ * Which API key and host the registration was made with is a separate
+ * question; see `RegisterSubscription.madeWithThisConfiguration`.
+ */
+async function covers(
+  registration: StoredRegistration | undefined,
+  wanted: string | undefined,
+  subscription: PushSubscription | null,
+): Promise<boolean> {
+  if (!registration || !subscription) {
+    return false;
+  }
+  if (wanted !== undefined && registration.externalId !== wanted) {
+    return false;
+  }
+  if (registration.subscriptionHash === undefined) {
+    return true;
+  }
+  const current = toSubscriptionJson(subscription);
+  return (
+    current !== undefined &&
+    registration.subscriptionHash === (await hashSubscription(current))
+  );
+}
+
+/**
+ * What `pt_registrationError` says of a failure: the code and the HTTP
+ * status of a `PushToApiError`, the `name` of anything else. Never the
+ * message, which could repeat what was sent.
+ */
+function failureCode(error: unknown): { code: string; status: number } {
+  if (error instanceof PushToApiError) {
+    return { code: error.code.slice(0, 64), status: error.status };
+  }
+  const name = (error as { name?: unknown } | null)?.name;
+  return {
+    code: typeof name === 'string' && name ? name.slice(0, 64) : 'Error',
+    status: 0,
+  };
+}
+
+/**
+ * What makes the SDK register by itself (only with the `identity` option):
+ * the worker started, `chrome.permissions.onAdded` reported the
+ * `notifications` permission (`grant`), a page of the extension said it was
+ * granted (`message`), or the `pt-retry` alarm fired.
+ */
+export type SyncTrigger = 'startup' | 'grant' | 'message' | 'alarm';
+
+/** See `PushNotifications.identityChanged`, which checks it first. */
+export const IDENTITY_OPTION_NEEDED =
+  'identityChanged() needs the identity option; without it call identify(user) or reset().';
+
+/** An answer of the `identity` callback that was not applied; see `applyAnswer`. */
+const DROPPED = Symbol('dropped');
+
+/** See `RegisterSubscription.syncing`. */
+interface CallbackRun {
+  /** The generation the callback was asked in. */
+  generation: number;
+  /**
+   * True once the step that applies the answer (or records that there is
+   * none) has begun in the queue. From then on the run has read the opt-out
+   * as it was: see `subscribeAsking`.
+   */
+  applying: boolean;
+  /**
+   * `undefined` when the answer was dropped: an identity call was made
+   * meanwhile, and that call registers. Rejects like `applyAnswer`.
+   */
+  result: Promise<RegistrationResult | undefined>;
+}
+
 function isEndpointConflict(error: unknown) {
   return (
     error instanceof PushToApiError &&
@@ -178,14 +274,130 @@ export class RegisterSubscription {
   // One registration at a time: two that overlap (anonymous at startup, then
   // identified) could finish out of order and leave the fingerprint of the
   // earlier one, and the next call would be skipped for 24 hours. Static
-  // because `PushNotifications` makes a new instance for every call.
+  // because the SDK can be constructed more than once in a worker, and every
+  // instance registers the same browser.
   private static queue: Promise<unknown> = Promise.resolve();
+
+  /**
+   * The identity call made last in this worker (`identify`, `reset`,
+   * `registerPushSubscription`, `identityChanged`), with the generation it
+   * raised. A call whose callback answer was dropped because a later one
+   * was made settles like that later one.
+   */
+  private static latestIdentityCall?: {
+    generation: number;
+    result: Promise<RegistrationResult>;
+  };
+
+  /**
+   * The registration under way that asked the `identity` callback last: an
+   * automatic one (`sync`), the one of `subscribe()`, or the one of
+   * `identityChanged()`, from the moment it asks the callback until its
+   * answer is applied. A `sync` or a `subscribe()` that finds a
+   * registration is needed meanwhile (the grant reported twice, a grant
+   * during the one at startup, the `subscribe()` a page sends right after a
+   * grant, the alarm during an `identityChanged()`) joins it: one callback
+   * call, one request, and one record if it fails. This is the only place
+   * where a call of the callback is shared.
+   *
+   * `identityChanged()` never joins: it always starts a run of its own, in
+   * the generation it has just raised, and that run takes this place.
+   */
+  private static syncing?: CallbackRun;
+
+  /**
+   * The automatic attempt this worker has written down and not ended yet
+   * (see `beginAttempt`), and how many `sync` calls are waiting for it to
+   * end. This is what tells an attempt that is under way here from one an
+   * earlier worker did not live to finish: only the second is waited out.
+   */
+  private static attemptUnderWay?: { at: number; holders: number };
+
+  /** Computed once per instance; see `configHash`. */
+  private configHashed?: Promise<string>;
 
   constructor(
     private readonly api: ApiClient,
     private readonly apiKey: string,
     private readonly vapidPublicKey?: string,
+    private readonly identity?: IdentityCallback,
   ) {}
+
+  /**
+   * SHA-256 of the configuration this instance registers with: the API
+   * root, the API key and the configured VAPID public key (not one read
+   * from the API). It is stored with a registration, so that a build with
+   * another key or another host can tell that the cached registration is
+   * not its own without asking anybody. The key is only ever stored inside
+   * this hash.
+   *
+   * This is a second hash next to `fingerprint`, not a part split off it:
+   * the fingerprint also covers the user and the subscription, which are
+   * not known before the `identity` callback has answered, and entries
+   * written by 1.1.0 keep a fingerprint that still compares.
+   */
+  private configHash(): Promise<string> {
+    this.configHashed ??= sha256Hex(
+      JSON.stringify([
+        'config',
+        this.api.baseUrl,
+        this.apiKey,
+        this.vapidPublicKey?.trim() || null,
+      ]),
+    );
+    return this.configHashed;
+  }
+
+  /**
+   * Whether the cached registration was made with this instance's API key,
+   * host and configured VAPID key. `undefined` when the entry does not say
+   * (it was written before 1.2.0).
+   */
+  private async madeWithThisConfiguration(
+    registration: StoredRegistration,
+  ): Promise<boolean | undefined> {
+    if (registration.configHash === undefined) {
+      return undefined;
+    }
+    return registration.configHash === (await this.configHash());
+  }
+
+  /** Whether the SDK was constructed with the `identity` option. */
+  public get asksIdentity(): boolean {
+    return this.identity !== undefined;
+  }
+
+  /**
+   * The SDK was constructed again in this worker. That counts as an
+   * identity call: an answer the callback of the instance before was asked
+   * for is not applied.
+   */
+  public static constructedAgain(): void {
+    IdentitySource.bump();
+    RegisterSubscription.latestIdentityCall = undefined;
+  }
+
+  /**
+   * Every identity call goes through here, before its first `await`: the
+   * generation is raised synchronously, so that an answer the callback was
+   * asked for before this call is never applied after it.
+   */
+  private identityCall(
+    run: (generation: number) => Promise<RegistrationResult>,
+  ): Promise<RegistrationResult> {
+    const generation = IdentitySource.bump();
+    const result = run(generation);
+    RegisterSubscription.latestIdentityCall = { generation, result };
+    return result;
+  }
+
+  /**
+   * `false` for an SDK constructed with `enabled: false`: the calls below
+   * do their local part and nothing is subscribed or sent.
+   */
+  public get enabled(): boolean {
+    return this.api.enabled;
+  }
 
   /**
    * Everything that reads or changes the registration runs in call order,
@@ -208,13 +420,17 @@ export class RegisterSubscription {
    * at all then.
    *
    * Without the `notifications` permission nothing is subscribed or sent
-   * (`permission_required`); {@link registerRemembered} makes the
-   * registration once the permission is there.
+   * (`permission_required`). The registration is made once the permission
+   * is there: by {@link registerRemembered} without the `identity` option,
+   * by {@link sync}, which asks the callback, with it.
    *
    * After `unsubscribe()` nothing is subscribed or sent either
    * (`unsubscribed`): only {@link subscribe} ends an opt-out. This matters
    * because this call is meant to run on every service-worker start, where
    * it must not undo what the user asked for.
+   *
+   * With `enabled: false` nothing is subscribed or sent either (`disabled`),
+   * also after `unsubscribe()` and without the permission.
    *
    * In every case `user` is remembered as the identity asked for.
    *
@@ -226,38 +442,628 @@ export class RegisterSubscription {
     user?: User,
   ): Promise<RegistrationResult> {
     assertSafeId(user);
-    return RegisterSubscription.enqueue(async () => {
-      await this.remember(user);
-      if (await PushNotificationStorage.isOptedOut()) {
-        return {
-          status: 'unsubscribed',
-          externalId: toUserBody(
-            user,
-            await PushNotificationStorage.getAnonymousId(),
-          ).external_id,
-        };
-      }
-      return this.register(currentUrl, user);
-    });
+    // Nothing is awaited above: see `identityCall`.
+    return this.identityCall(() =>
+      RegisterSubscription.enqueue(() => this.apply(currentUrl, user)),
+    );
+  }
+
+  /**
+   * What a registration call does once it is its turn in the queue, for an
+   * explicit call and for an answer of the `identity` callback alike:
+   * remember the identity, then register unless the user opted out. The
+   * opt-out and (in `register`) the permission are read here, inside the
+   * queue, so a state that changed while the callback ran is respected.
+   */
+  private async apply(
+    currentUrl: string,
+    user?: User,
+    fromCallback = false,
+  ): Promise<RegistrationResult> {
+    await this.remember(user, fromCallback);
+    // With `enabled: false` the answer is `disabled` whether or not the
+    // user opted out: `register` gives it.
+    if (this.enabled && (await PushNotificationStorage.isOptedOutInQueue())) {
+      return {
+        status: 'unsubscribed',
+        externalId: toUserBody(
+          user,
+          await PushNotificationStorage.getAnonymousId(),
+        ).external_id,
+      };
+    }
+    return this.register(currentUrl, user);
   }
 
   /**
    * Ends an opt-out and registers with the identity last asked for (the
    * anonymous subscriber when none was). The only call that ends an opt-out.
    * On a browser that is not opted out it is a registration with the
-   * remembered identity.
+   * remembered identity. With `enabled: false` the opt-out ends all the
+   * same, and nothing is registered (`disabled`).
+   *
+   * With the `identity` option the identity to register is the callback's
+   * answer; see `subscribeAsking`.
    */
   public subscribe(currentUrl: string): Promise<RegistrationResult> {
+    const identity = this.identity;
+    // With `enabled: false` the callback is asked by `identityChanged()`
+    // only.
+    if (identity && this.enabled) {
+      return this.subscribeAsking(currentUrl, identity);
+    }
     return RegisterSubscription.enqueue(async () => {
-      if (await PushNotificationStorage.isOptedOut()) {
+      if (await PushNotificationStorage.isOptedOutInQueue()) {
         await PushNotificationStorage.setOptedOut(false);
       }
       const identity = await PushNotificationStorage.getIdentity();
       if (!identity) {
-        await this.remember(undefined);
+        await this.remember(undefined, false);
       }
       return this.register(currentUrl, identity?.user);
     });
+  }
+
+  /**
+   * `subscribe()` with the `identity` option. The opt-out ends first. Then,
+   * unless a registration under 24 hours old already covers the remembered
+   * identity (`unchanged`, and the callback is not called), the callback is
+   * asked and its answer registered.
+   *
+   * When a registration that asked the callback is already under way (a
+   * page calls `subscribe()` right after the grant that started one), this
+   * call joins it instead of asking the callback a second time: see
+   * `syncing`.
+   *
+   * Rejects with `identity_unavailable` when the callback fails; the
+   * failure is recorded and tried again later, and the opt-out stays ended,
+   * because the user asked to turn notifications on.
+   */
+  private async subscribeAsking(
+    currentUrl: string,
+    identity: IdentityCallback,
+  ): Promise<RegistrationResult> {
+    const first = await RegisterSubscription.enqueue(async () => {
+      if (await PushNotificationStorage.isOptedOutInQueue()) {
+        await PushNotificationStorage.setOptedOut(false);
+      }
+      const covered = await this.coveredResult();
+      if (covered) {
+        return { covered };
+      }
+      // Decided here, inside the queue. A run that has not begun to apply
+      // its answer will do so after this step, with the opt-out ended. One
+      // that has begun read the opt-out as it was before: its `unsubscribed`
+      // is not the answer to this call. And one that was asked before an
+      // identity call was made will have its answer dropped.
+      const running = RegisterSubscription.syncing;
+      const joinable =
+        running !== undefined &&
+        !running.applying &&
+        running.generation === IdentitySource.generation;
+      return { run: joinable ? running : undefined };
+    });
+    if (first.covered) {
+      return first.covered;
+    }
+    const run = first.run ?? this.startRun(currentUrl, identity);
+    // A failure of the callback, or of the registration, is this call's too.
+    const result = await run.result;
+    return result ?? RegisterSubscription.settleLikeLatest(run.generation);
+  }
+
+  /**
+   * Asks the callback and applies its answer, as the run the next `sync` or
+   * `subscribe()` joins: see `syncing`. The caller awaits `result`.
+   * `identityChanging` is true for the run of `identityChanged()`.
+   */
+  private startRun(
+    currentUrl: string,
+    identity: IdentityCallback,
+    identityChanging = false,
+  ): CallbackRun {
+    const asked = IdentitySource.ask(identity);
+    const run: CallbackRun = {
+      generation: asked.generation,
+      applying: false,
+      result: this.applyAnswer(currentUrl, asked, identityChanging, () => {
+        run.applying = true;
+      }).then((result) => (result === DROPPED ? undefined : result)),
+    };
+    RegisterSubscription.syncing = run;
+    const finished = () => {
+      if (RegisterSubscription.syncing === run) {
+        RegisterSubscription.syncing = undefined;
+      }
+    };
+    run.result.then(finished, finished);
+    return run;
+  }
+
+  /**
+   * `identityChanged()`: who is signed in may have changed. Only with the
+   * `identity` option.
+   *
+   * 1. The delivery gate closes at once, in memory. The mark in
+   *    `pt_identity` that keeps it closed in a later worker is written at
+   *    once too, without waiting for the registration queue, and again when
+   *    this call's turn in the queue comes. So a worker or a browser that
+   *    stops after that first write has landed starts with the gate closed
+   *    and asks the callback again: at its start, or, while the time an
+   *    earlier failure or unfinished attempt set is still ahead, when the
+   *    alarm for that time fires (`needsSync`). With `enabled: false`
+   *    nothing asks at a start: the gate stays closed until the next
+   *    identity call. A worker that stops before that write (a storage
+   *    write away from the call) has lost the call. Until an identity is
+   *    remembered again, what arrives is for a user who may have left.
+   * 2. The callback is asked with a call of its own, whatever the backoff.
+   * 3. Its answer is applied as `identify` / `reset` would apply it, which
+   *    removes the mark. If the callback fails, the mark stays, the SDK's
+   *    notifications are taken off the screen (who is at the browser is not
+   *    known), and the call rejects with `identity_unavailable`.
+   *
+   * If another identity call is made before the callback answers, the
+   * answer is dropped and this call settles like that later one. If the SDK
+   * was constructed again instead, there is no later call: the screen is
+   * cleared as for a callback that failed, the mark stays, and the call
+   * rejects with `identity_unavailable` (`details.reason: 'superseded'`).
+   */
+  public identityChanged(currentUrl: string): Promise<RegistrationResult> {
+    const identity = this.identity;
+    if (!identity) {
+      return Promise.reject(new TypeError(IDENTITY_OPTION_NEEDED));
+    }
+    // Nothing is awaited above: see `identityCall`.
+    return this.identityCall(async (generation) => {
+      PushNotificationStorage.identityChangeStarted();
+      // Not awaited: the write starts now, and the callback is asked below
+      // without waiting for it.
+      void PushNotificationStorage.markIdentityPendingAtOnce();
+      // Queued and not awaited: the steps below queue behind it. A mark
+      // that cannot be stored leaves the gate to the in-memory state above
+      // and to the identity the answer brings.
+      RegisterSubscription.enqueue(() =>
+        PushNotificationStorage.markIdentityPending(),
+      ).catch((error) =>
+        console.warn(
+          '[PushTo] could not store that the identity is changing',
+          error,
+        ),
+      );
+      // A run of its own, which a `sync` or a `subscribe()` made from here
+      // on joins: one failure of the callback is then recorded once.
+      const result = await this.startRun(currentUrl, identity, true).result;
+      return result ?? RegisterSubscription.settleLikeLatest(generation, true);
+    });
+  }
+
+  /**
+   * The registration the SDK makes by itself, with the `identity` option:
+   * it asks the callback and registers the answer. Nothing happens (and the
+   * callback is not called) with `enabled: false`, after `unsubscribe()`,
+   * without the `notifications` permission, or while a registration under
+   * 24 hours old covers the remembered identity. At a worker start, and
+   * when a page says the permission was granted, nothing happens either
+   * before the time the last failure set for the next attempt. A grant that
+   * `chrome.permissions.onAdded` reports is the user's action and does not
+   * wait, and the alarm is that time.
+   *
+   * Chrome can stop the worker before the attempt ends: it runs from a
+   * timer or a `chrome.*` event, which keep no worker alive, and a pending
+   * `pushManager.subscribe()` does not either. So the attempt is written
+   * down, with the `pt-retry` alarm, before the callback is asked: see
+   * `beginAttempt`. An alarm that fires while that attempt is still under
+   * way in this worker is set again at once: see
+   * `keepAlarmForAttemptUnderWay`.
+   *
+   * Never rejects: a failure is recorded, logged, and tried again later.
+   * Resolves to `undefined` when nothing was registered.
+   */
+  public async sync(
+    trigger: SyncTrigger,
+    currentUrl: string,
+  ): Promise<RegistrationResult | undefined> {
+    const identity = this.identity;
+    if (!identity || !this.enabled) {
+      if (trigger === 'alarm') {
+        // Set by an SDK that had the option; this one does not retry.
+        await chrome.alarms?.clear(RETRY_ALARM).catch(() => undefined);
+      }
+      return undefined;
+    }
+    if (trigger === 'alarm') {
+      await this.keepAlarmForAttemptUnderWay();
+    }
+    let attemptAt: number | undefined;
+    try {
+      // One step in the queue for both: a second `sync` that had its turn
+      // in between would not find the run of this one to join.
+      const needed = await RegisterSubscription.enqueue(async () => {
+        if (!(await this.needsSync(trigger))) {
+          return false;
+        }
+        attemptAt = await this.beginAttempt();
+        return true;
+      });
+      if (!needed) {
+        return undefined;
+      }
+      // Not one whose answer an identity call made since will drop.
+      const running = RegisterSubscription.syncing;
+      if (running && running.generation === IdentitySource.generation) {
+        // Its failure is its own to log.
+        return await running.result.catch(() => undefined);
+      }
+      // Dropped (`undefined`): the identity call that was made meanwhile
+      // registers.
+      return await this.startRun(currentUrl, identity).result;
+    } catch (error) {
+      // A failure of the callback was logged where it was called.
+      if (
+        !(error instanceof PushToApiError) ||
+        error.code !== 'identity_unavailable'
+      ) {
+        console.warn(
+          '[PushTo] could not register by itself; it is tried again later',
+          error,
+        );
+      }
+      return undefined;
+    } finally {
+      if (attemptAt !== undefined) {
+        const at = attemptAt;
+        await RegisterSubscription.enqueue(() => this.endAttempt(at));
+      }
+    }
+  }
+
+  /**
+   * Runs in the queue, once `needsSync` has decided that the SDK registers
+   * by itself now, and before the first long wait (the callback, the push
+   * service, the API). Makes sure something outlives the worker.
+   *
+   * When this attempt is on schedule (the first one, or the time the last
+   * failure or the last unfinished attempt set has come), it is written to
+   * `pt_registrationAttempt` as one more attempt in a row, and the
+   * `pt-retry` alarm is set as if it had failed already. If the worker
+   * stops, the alarm makes the next attempt, and the attempts that never
+   * end are spaced like the ones that fail: 1 minute, 5 minutes, 30
+   * minutes, 6 hours. Resolves to the entry's `at` then, for `endAttempt`.
+   *
+   * An attempt made before that time (a grant that `permissions.onAdded`
+   * reports) leaves the schedule alone, like a failure made before it (see
+   * `recordFailure`): the alarm for that time is only set again, in case it
+   * is gone.
+   *
+   * A `sync` that finds the attempt of another `sync` of this worker under
+   * way (it joins that run, or starts one because the SDK was constructed
+   * again) shares its entry: the entry stays until the last of them ends.
+   *
+   * Best effort, never rejects. Without the entry no alarm is set: an alarm
+   * that finds no entry would count every attempt as the first, and wake
+   * the worker every minute for as long as storage is full.
+   */
+  private async beginAttempt(): Promise<number | undefined> {
+    try {
+      const previous = await this.lastAttemptOrFailure();
+      const underWay = RegisterSubscription.attemptUnderWay;
+      if (previous?.underWayHere && underWay) {
+        underWay.holders++;
+        return underWay.at;
+      }
+      const now = Date.now();
+      if (previous && retryWaitMs(previous.retryAt, now) > 0) {
+        await chrome.alarms?.create(RETRY_ALARM, { when: previous.retryAt });
+        return undefined;
+      }
+      const failures = (previous?.failures ?? 0) + 1;
+      const attempt: StoredRegistrationAttempt = {
+        at: now,
+        failures,
+        retryAt: now + retryDelayMs(failures),
+      };
+      await PushNotificationStorage.setRegistrationAttempt(attempt);
+      RegisterSubscription.attemptUnderWay = { at: attempt.at, holders: 1 };
+      await chrome.alarms?.create(RETRY_ALARM, { when: attempt.retryAt });
+      return attempt.at;
+    } catch (storageError) {
+      console.warn(
+        '[PushTo] could not store that a registration is under way; if the service worker stops before it ends, it is made again at the next start',
+        storageError,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * The `pt-retry` alarm fired, and Chrome has removed it: an alarm without
+   * a period fires once. If the attempt this worker wrote down is still
+   * under way (a `pushManager.subscribe()` that does not answer holds the
+   * queue, in a worker something else keeps alive), the `sync` of this
+   * alarm waits in the queue behind it, where `beginAttempt` cannot set the
+   * next alarm before that attempt ends. Should the worker stop first,
+   * nothing would be left to wake the next one. So the alarm is set again
+   * here, outside the queue, for the next step of the schedule.
+   *
+   * The entry is left as it is: the attempt that ends replaces or removes
+   * this alarm (`clearFailure`, `recordFailure`, `endAttempt`), and the
+   * next worker counts an entry it finds unfinished as one more in a row
+   * (`beginAttempt`). Never rejects.
+   */
+  private async keepAlarmForAttemptUnderWay(): Promise<void> {
+    try {
+      const underWay = RegisterSubscription.attemptUnderWay;
+      if (!underWay) {
+        return;
+      }
+      const attempt = await PushNotificationStorage.getRegistrationAttempt();
+      // Not one that has ended meanwhile: its record, or none, stands then.
+      if (
+        attempt?.at !== underWay.at ||
+        RegisterSubscription.attemptUnderWay !== underWay
+      ) {
+        return;
+      }
+      await chrome.alarms?.create(RETRY_ALARM, {
+        when: Date.now() + retryDelayMs(attempt.failures + 1),
+      });
+    } catch (error) {
+      console.warn(
+        '[PushTo] could not set the alarm for the next registration attempt again',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Runs in the queue when the attempt `beginAttempt` wrote down has ended.
+   * A success or a recorded failure has removed the entry already (see
+   * `clearFailure`, `recordFailure`). It is still there when the attempt
+   * ended with nothing to retry: the answer was dropped for a later
+   * identity call, or the user opted out or the permission went while the
+   * callback ran. The entry and its alarm are removed then. Never rejects.
+   */
+  private async endAttempt(at: number): Promise<void> {
+    const underWay = RegisterSubscription.attemptUnderWay;
+    if (underWay?.at === at) {
+      // Another `sync` of this worker is still waiting for it.
+      if (--underWay.holders > 0) {
+        return;
+      }
+      RegisterSubscription.attemptUnderWay = undefined;
+    }
+    try {
+      const attempt = await PushNotificationStorage.getRegistrationAttempt();
+      // Not the one of a later attempt.
+      if (attempt?.at !== at) {
+        return;
+      }
+      await PushNotificationStorage.clearRegistrationAttempt();
+      const failure = await PushNotificationStorage.getRegistrationError();
+      const wait = retryWaitMs(failure?.retryAt, Date.now());
+      if (failure?.retryAt !== undefined && wait > 0) {
+        // The time an earlier failure set still stands.
+        await chrome.alarms?.create(RETRY_ALARM, { when: failure.retryAt });
+      } else {
+        await chrome.alarms?.clear(RETRY_ALARM);
+      }
+    } catch (storageError) {
+      console.warn(
+        '[PushTo] could not remove the record of the registration that was under way',
+        storageError,
+      );
+    }
+  }
+
+  /**
+   * What the schedule of the automatic attempts goes by: the attempt under
+   * way (or one a worker did not live to finish), else the last failure.
+   * The attempt is the later of the two whenever both are there.
+   */
+  private async lastAttemptOrFailure(): Promise<
+    | {
+        failures: number;
+        retryAt?: number;
+        /** An attempt, not a failure. */
+        unfinished: boolean;
+        /** An attempt this worker began and has not ended. */
+        underWayHere: boolean;
+      }
+    | undefined
+  > {
+    const attempt = await PushNotificationStorage.getRegistrationAttempt();
+    if (attempt) {
+      return {
+        ...attempt,
+        unfinished: true,
+        underWayHere: RegisterSubscription.attemptUnderWay?.at === attempt.at,
+      };
+    }
+    const failure = await PushNotificationStorage.getRegistrationError();
+    return failure && { ...failure, unfinished: false, underWayHere: false };
+  }
+
+  /** Whether `sync` has a registration to make; runs in the queue. */
+  private async needsSync(trigger: SyncTrigger): Promise<boolean> {
+    // The message is only a page's word for the grant, and a page can send
+    // it as often as it likes: it does not get past the backoff.
+    if (trigger === 'startup' || trigger === 'message') {
+      // The time an attempt set that a worker did not live to finish is
+      // waited for like the time a failure set.
+      // An attempt under way in this worker is not waited for: this call
+      // joins it.
+      const previous = await this.lastAttemptOrFailure();
+      if (
+        previous &&
+        !previous.underWayHere &&
+        retryWaitMs(previous.retryAt, Date.now()) > 0
+      ) {
+        // The alarm is what makes that attempt. Chrome drops alarms when
+        // the extension is updated, so it is set again for the same time.
+        await chrome.alarms
+          ?.create(RETRY_ALARM, { when: previous.retryAt })
+          .catch(() => undefined);
+        return false;
+      }
+    }
+    if (
+      (await PushNotificationStorage.isOptedOutInQueue()) ||
+      !(await hasNotificationsPermission())
+    ) {
+      return false;
+    }
+    return (await this.coveredResult()) === undefined;
+  }
+
+  /**
+   * The answer of a registration that does not have to be made: one under
+   * 24 hours old covers the remembered identity, it was made with the API
+   * key and host this instance has, and no change of identity is waiting
+   * for its answer. `undefined` otherwise, also when no identity was ever
+   * remembered. This is the only use the SDK makes of a callback answer it
+   * remembered: deciding that the callback need not be asked.
+   *
+   * An entry that does not say which configuration it was made with
+   * (written before 1.2.0) is not enough: the application's `identify` on
+   * every start used to compare the key and the host through the
+   * fingerprint, and nothing does so here. The one registration call that
+   * follows adds what is missing, with a request only if something changed.
+   */
+  private async coveredResult(): Promise<RegistrationResult | undefined> {
+    const [identity, registration, anonymousId, granted] = await Promise.all([
+      PushNotificationStorage.getIdentity(),
+      PushNotificationStorage.getRegistration(),
+      PushNotificationStorage.getAnonymousId(),
+      hasNotificationsPermission(),
+    ]);
+    if (
+      !identity ||
+      identity.pending ||
+      !registration ||
+      !isFresh(registration.registeredAt, Date.now())
+    ) {
+      return undefined;
+    }
+    const wanted = identity.id ?? `anon:${anonymousId}`;
+    // Without the permission pushManager only fails.
+    const subscription = granted ? await currentSubscription() : null;
+    if (
+      !(await covers(registration, wanted, subscription)) ||
+      (await this.madeWithThisConfiguration(registration)) !== true
+    ) {
+      return undefined;
+    }
+    const result: RegistrationResult = {
+      status: 'unchanged',
+      externalId: wanted,
+    };
+    if (registration.userId !== undefined) {
+      result.userId = registration.userId;
+    }
+    if (registration.endpointId !== undefined) {
+      result.endpointId = registration.endpointId;
+    }
+    return result;
+  }
+
+  /**
+   * Waits for an answer of the `identity` callback (outside the queue) and
+   * applies it (inside it), if it is still wanted: an identity call made
+   * since the callback was asked raised the generation, and the answer,
+   * or the failure, is then dropped (`DROPPED`). The generation is compared
+   * inside the queue, where the identity calls made before this step have
+   * already run.
+   *
+   * Rejects with `identity_unavailable` when the callback failed, after
+   * `callbackFailed` has run, and with the registration's own error.
+   *
+   * `applying` is called when the step inside the queue begins, whichever
+   * way the callback settled.
+   */
+  private async applyAnswer(
+    currentUrl: string,
+    asked: AskedIdentity,
+    identityChanging: boolean,
+    applying?: () => void,
+  ): Promise<RegistrationResult | typeof DROPPED> {
+    let user: User | undefined;
+    try {
+      user = await asked.answer;
+    } catch (error) {
+      const current = await RegisterSubscription.enqueue(async () => {
+        applying?.();
+        if (IdentitySource.generation !== asked.generation) {
+          return false;
+        }
+        await this.callbackFailed(error, identityChanging);
+        return true;
+      });
+      if (!current) {
+        return DROPPED;
+      }
+      throw error;
+    }
+    return RegisterSubscription.enqueue(async () => {
+      applying?.();
+      if (IdentitySource.generation !== asked.generation) {
+        return DROPPED;
+      }
+      return this.apply(currentUrl, user, true);
+    });
+  }
+
+  /**
+   * The callback gave no answer. The failure is recorded and the next
+   * attempt scheduled (not with `enabled: false`, which records and retries
+   * nothing). While a change of identity is waiting for its answer, who is
+   * at this browser is not known: the SDK's notifications are taken off the
+   * screen, and the mark that holds new ones back stays.
+   */
+  private async callbackFailed(error: unknown, identityChanging: boolean) {
+    if (this.enabled) {
+      await this.recordFailure(error);
+    }
+    let unknownUser = identityChanging;
+    if (!unknownUser) {
+      try {
+        unknownUser =
+          (await PushNotificationStorage.getIdentity())?.pending === true;
+      } catch {
+        // Not readable: as if it were.
+        unknownUser = true;
+      }
+    }
+    if (unknownUser) {
+      await clearDisplayedNotifications();
+    }
+  }
+
+  /**
+   * How a call settles whose callback answer was dropped: like the identity
+   * call that was made after it, with its result or its error. When there
+   * is none (the SDK was constructed again, and that is what dropped the
+   * answer), it rejects with `details.reason: 'superseded'`.
+   *
+   * For `identityChanged()` that rejection leaves the change unanswered,
+   * with the mark in place: as for a callback that failed, who is at this
+   * browser is not known, so the SDK's notifications are taken off the
+   * screen first.
+   */
+  private static async settleLikeLatest(
+    generation: number,
+    identityChanging = false,
+  ): Promise<RegistrationResult> {
+    const latest = RegisterSubscription.latestIdentityCall;
+    if (latest && latest.generation > generation) {
+      return latest.result;
+    }
+    if (identityChanging) {
+      await clearDisplayedNotifications();
+    }
+    throw identityUnavailable(
+      'superseded',
+      'PushNotifications was constructed again before the `identity` callback answered; the answer was dropped.',
+    );
   }
 
   /**
@@ -272,7 +1078,7 @@ export class RegisterSubscription {
     currentUrl: string,
   ): Promise<RegistrationResult | undefined> {
     return RegisterSubscription.enqueue(async () => {
-      if (await PushNotificationStorage.isOptedOut()) {
+      if (await PushNotificationStorage.isOptedOutInQueue()) {
         return undefined;
       }
       const identity = await PushNotificationStorage.getIdentity();
@@ -299,6 +1105,14 @@ export class RegisterSubscription {
    *
    * 1. The opted-out flag is stored. From here on nothing registers until
    *    {@link subscribe}, and a push that still arrives is not displayed.
+   *    The flag is written at once, when the call is made, and again here,
+   *    in its turn in the queue; between the two the gate is also held
+   *    closed in memory. So a push is held back from the call itself, also
+   *    while a request made before it holds the queue, and a worker that
+   *    stops before this turn comes starts opted out (steps 2 to 5 have not
+   *    happened then; the next `unsubscribe()` or `subscribe()` settles it).
+   *    A `subscribe()` made before this call and still queued does not
+   *    remove the flag.
    * 2. The SDK's notifications on screen are taken away.
    * 3. The browser's subscription is removed. This is what stops delivery,
    *    so it does not wait for the network.
@@ -306,17 +1120,24 @@ export class RegisterSubscription {
    *    keys read before step 3 (they are what proves the address is this
    *    browser's). Best effort: a failure is logged, and push-api disables
    *    the endpoint by itself when the push service next reports it gone.
+   *    Skipped with `enabled: false`, which makes no request: step 3 still
+   *    removes a subscription an earlier enabled run made.
    * 5. The registration and VAPID caches are deleted. The remembered
    *    identity stays: it is what `subscribe()` registers.
    *
-   * Rejects only when the browser itself could not remove the subscription.
-   * When the subscription cannot be read at all (the `notifications`
-   * permission is missing) steps 3 and 4 cannot happen; the flag of step 1
-   * is then what keeps anything from being displayed.
+   * Rejects when the flag of step 1 cannot be stored, before steps 2 to 5
+   * are begun, and when the browser itself could not remove the
+   * subscription. When the subscription cannot be read at all (the
+   * `notifications` permission is missing) steps 3 and 4 cannot happen; the
+   * flag of step 1 is then what keeps anything from being displayed.
    */
   public unsubscribe(): Promise<void> {
+    // Before anything is awaited: the gate closes with the call. A flag
+    // that cannot be written now is written in the queue below, and that
+    // write is the one whose failure the caller hears of.
+    PushNotificationStorage.optOutStarted().catch(() => undefined);
     return RegisterSubscription.enqueue(async () => {
-      await PushNotificationStorage.setOptedOut(true);
+      await PushNotificationStorage.optOutQueued();
       await clearDisplayedNotifications();
       try {
         const subscription = await currentSubscription();
@@ -333,7 +1154,7 @@ export class RegisterSubscription {
         } catch (error) {
           failure = error;
         }
-        if (json) {
+        if (json && this.enabled) {
           try {
             await this.api.deleteSubscription({ subscription: json });
           } catch (error) {
@@ -353,6 +1174,8 @@ export class RegisterSubscription {
         }
       } finally {
         await PushNotificationStorage.clearRegistrationAndVapidKey();
+        // Nothing is being attempted any more, so nothing is failing.
+        await this.clearFailure();
       }
     });
   }
@@ -363,6 +1186,10 @@ export class RegisterSubscription {
    */
   public sendTestNotification(): Promise<{ notificationId: number }> {
     return RegisterSubscription.enqueue(async () => {
+      // Only the API can send it, and an invented id would be a lie.
+      if (!this.enabled) {
+        throw disabledError('sendTestNotification()');
+      }
       const subscription = await currentSubscription();
       const json = subscription ? toSubscriptionJson(subscription) : undefined;
       if (!json) {
@@ -405,22 +1232,26 @@ export class RegisterSubscription {
 
   /** What this browser knows about its registration. No request is made. */
   public async getState(): Promise<PushState> {
-    const [granted, registration, identity, optedOut, anonymousId] =
+    const [granted, registration, identity, optedOut, anonymousId, failure] =
       await Promise.all([
         hasNotificationsPermission(),
         PushNotificationStorage.getRegistration(),
         PushNotificationStorage.getIdentity(),
         PushNotificationStorage.isOptedOut(),
         PushNotificationStorage.getAnonymousId(),
+        PushNotificationStorage.getRegistrationError(),
       ]);
     // Without the permission pushManager only fails.
     const subscription = granted ? await currentSubscription() : null;
 
     const state: PushState = {
+      // Set below, once the delivery gate has been read.
+      status: 'pending',
       permission: granted ? 'granted' : 'missing',
       subscribed: subscription !== null,
       registered: false,
       optedOut,
+      enabled: this.enabled,
       anonymousId,
       apiBaseUrl: this.api.baseUrl,
       sdkVersion: SDK_VERSION,
@@ -451,31 +1282,240 @@ export class RegisterSubscription {
     if (blocked) {
       state.deliveryBlocked = blocked;
     }
+    state.status = notificationStatus({
+      optedOut,
+      permissionGranted: granted,
+      deliveryBlocked: blocked,
+      covered:
+        (await covers(
+          registration,
+          identity ? (identity.id ?? `anon:${anonymousId}`) : undefined,
+          subscription,
+        )) &&
+        // A registration made with another key or host is another
+        // tenant's. One that does not say (written before 1.2.0) counts:
+        // an upgrade alone must not turn the switch.
+        registration !== undefined &&
+        (await this.madeWithThisConfiguration(registration)) !== false,
+    });
+    if (failure) {
+      state.registrationError = {
+        code: failure.code,
+        status: failure.status,
+        at: new Date(failure.at).toISOString(),
+      };
+      // Only this SDK's own promise: one without the option, or with
+      // `enabled: false`, makes no automatic attempt.
+      if (this.identity && this.enabled) {
+        // An attempt made since that failure set the time anew.
+        const retryAt =
+          (await PushNotificationStorage.getRegistrationAttempt())?.retryAt ??
+          failure.retryAt;
+        if (retryAt !== undefined) {
+          state.registrationError.retryAt = new Date(retryAt).toISOString();
+        }
+      }
+    }
     return state;
   }
 
   /**
-   * Stores what an explicit call asked for, and takes the notifications on
-   * screen away when the identified user changes. Best effort: a storage
+   * Stores the identity asked for, by an explicit call or by an answer of
+   * the `identity` callback (`fromCallback`), and takes the notifications
+   * on screen away when the identified user changes. Best effort: a storage
    * failure is logged and the call goes on. Nothing is written when nothing
    * changed, which is every service-worker start but the first.
+   *
+   * Of an answer of the callback only the id is stored, and whether there
+   * was more: see `PushNotificationStorage.replaceIdentity`.
+   *
+   * An answer that cannot be stored is not allowed to be lost with the
+   * worker: what is stored then still names whoever was there before, and
+   * a cached registration for that user would open the gate and keep the
+   * next worker from asking. So the cached registration is removed (the
+   * next worker then holds pushes back and asks the callback again) and the
+   * screen is cleared, since which user was stored cannot be told here.
+   * That costs the user who is still signed in their notifications on
+   * screen and a full registration, so the answer is first stored a second
+   * time: one read or write of storage that failed is not a storage that
+   * cannot be written. An explicit call is left as it was in 1.1.0: the
+   * application repeats it.
    */
-  private async remember(user?: User) {
+  private async remember(user: User | undefined, fromCallback: boolean) {
     let previousId: string | undefined;
+    let unknownUser = false;
+    const store = () =>
+      PushNotificationStorage.replaceIdentity(user, !fromCallback);
     try {
-      previousId = (await PushNotificationStorage.replaceIdentity(user))?.id;
+      previousId = (await (fromCallback ? store().catch(store) : store()))?.id;
     } catch (error) {
       console.warn('[PushTo] could not store the identity asked for', error);
+      if (fromCallback) {
+        unknownUser = true;
+        await PushNotificationStorage.clearRegistration().catch(
+          () => undefined,
+        );
+      }
     }
     // Another person may be at this browser now: what was shown to the user
     // who was signed in is taken off the screen. Whether the registration
     // that follows succeeds does not matter for that.
-    if (previousId !== undefined && previousId !== identifiedId(user)) {
+    if (
+      unknownUser ||
+      (previousId !== undefined && previousId !== identifiedId(user))
+    ) {
       await clearDisplayedNotifications();
     }
   }
 
+  /**
+   * Every registration goes through here, whichever call asked for it, so
+   * that `getState().registrationError` tells of the last attempt: a failure
+   * is recorded before it is thrown on, and a registration that succeeded
+   * (`registered`, or `unchanged`: the API holds what was asked for) removes
+   * the record. The answers that attempt nothing (`disabled`,
+   * `permission_required`) leave it as it is.
+   */
   private async register(
+    currentUrl: string,
+    user?: User,
+  ): Promise<RegistrationResult> {
+    // `enabled: false`: every registration ends here, before `pushManager`
+    // is touched or anything is sent. The caller has remembered the
+    // identity, which is all that happens.
+    if (!this.enabled) {
+      return {
+        status: 'disabled',
+        externalId: toUserBody(
+          user,
+          await PushNotificationStorage.getAnonymousId(),
+        ).external_id,
+      };
+    }
+
+    let result: RegistrationResult;
+    try {
+      result = await this.attemptRegistration(currentUrl, user);
+    } catch (error) {
+      await this.recordFailure(error);
+      throw error;
+    }
+    if (result.status === 'registered' || result.status === 'unchanged') {
+      await this.clearFailure();
+    }
+    return result;
+  }
+
+  /**
+   * Stores what `getState().registrationError` reports. Best effort and
+   * never rejects: the caller is about to throw the failure itself.
+   *
+   * With the `identity` option the SDK tries again by itself, so the record
+   * also holds when (`retryAt`), and the `pt-retry` alarm wakes the worker
+   * then. The wait grows with every failure in a row of an attempt that was
+   * made on that schedule: the first one, and each one made when the time
+   * set for it had come. An attempt made before that time (a grant,
+   * `subscribe()`, `identityChanged()`, an explicit `identify`) is recorded
+   * too, but leaves the count and the time as they are: however often it is
+   * made, it cannot push the next automatic attempt out to 6 hours. The
+   * count starts over only after a success. Without `chrome.alarms` the
+   * attempt is made by the first worker start after that time.
+   *
+   * An automatic attempt was counted when it began (`beginAttempt`, which
+   * wrote `pt_registrationAttempt`). A failure that finds that entry takes
+   * its count as it is, sets the time anew from now, and removes the entry:
+   * one attempt, one count, whether it failed or the worker stopped.
+   *
+   * A record that cannot be written to `chrome.storage.local` is kept in
+   * `chrome.storage.session`, or failing that in memory (see
+   * `PushNotificationStorage.setRegistrationError`), and logged. The alarm
+   * is set only for a record the next worker will find: an alarm without
+   * its record would count every failure as the first, and wake the worker
+   * every minute.
+   */
+  private async recordFailure(error: unknown): Promise<void> {
+    try {
+      const retries = this.identity !== undefined && this.enabled;
+      const failure = await PushNotificationStorage.getRegistrationError();
+      // An attempt that was written down was counted then (`beginAttempt`).
+      const attempt = retries
+        ? await PushNotificationStorage.getRegistrationAttempt()
+        : undefined;
+      const now = Date.now();
+      const early =
+        retries &&
+        attempt === undefined &&
+        failure !== undefined &&
+        retryWaitMs(failure.retryAt, now) > 0;
+      const previous = attempt ?? failure;
+      const record: StoredRegistrationError = {
+        ...failureCode(error),
+        at: now,
+        failures:
+          previous === undefined
+            ? 1
+            : attempt || early
+              ? previous.failures
+              : previous.failures + 1,
+      };
+      if (retries) {
+        record.retryAt =
+          early && failure.retryAt !== undefined
+            ? failure.retryAt
+            : now + retryDelayMs(record.failures);
+      }
+      const kept = await PushNotificationStorage.setRegistrationError(record);
+      if (kept.failure !== undefined) {
+        console.warn(
+          '[PushTo] could not store the failed registration attempt',
+          kept.failure,
+        );
+      }
+      if (attempt) {
+        // The failure is its record from here on.
+        await PushNotificationStorage.clearRegistrationAttempt();
+      }
+      if (record.retryAt !== undefined && kept.outlivesWorker) {
+        await chrome.alarms?.create(RETRY_ALARM, { when: record.retryAt });
+      }
+    } catch (storageError) {
+      console.warn(
+        '[PushTo] could not store the failed registration attempt',
+        storageError,
+      );
+    }
+  }
+
+  /**
+   * Removes the record of the last failed attempt and the one of the
+   * attempt under way, whichever is there, and the alarm set for the next
+   * attempt: nothing is written on a call that follows a success. Never
+   * rejects.
+   */
+  private async clearFailure(): Promise<void> {
+    try {
+      const [failure, attempt] = await Promise.all([
+        PushNotificationStorage.getRegistrationError(),
+        PushNotificationStorage.getRegistrationAttempt(),
+      ]);
+      if (failure) {
+        await PushNotificationStorage.clearRegistrationError();
+      }
+      if (attempt) {
+        await PushNotificationStorage.clearRegistrationAttempt();
+      }
+      if (failure?.retryAt !== undefined || attempt) {
+        await chrome.alarms?.clear(RETRY_ALARM);
+      }
+    } catch (storageError) {
+      console.warn(
+        '[PushTo] could not remove the record of the failed registration attempt',
+        storageError,
+      );
+    }
+  }
+
+  private async attemptRegistration(
     currentUrl: string,
     user?: User,
   ): Promise<RegistrationResult> {
@@ -526,7 +1566,19 @@ export class RegisterSubscription {
       user,
     );
 
+    const configHash = await this.configHash();
     if (previous?.fingerprint === request.fingerprint) {
+      // The fingerprint says the key, the host and the subscription are the
+      // ones registered. An entry that does not carry the configuration
+      // hash yet (written before 1.2.0), or carries another one for the
+      // same subscription, gets it here, with no request. If it cannot be
+      // stored the answer is the same, and the next call tries again.
+      if (previous.configHash !== configHash) {
+        await PushNotificationStorage.setRegistration({
+          ...previous,
+          configHash,
+        }).catch(() => undefined);
+      }
       const unchanged: RegistrationResult = {
         status: 'unchanged',
         externalId: request.body.external_id,
@@ -604,6 +1656,7 @@ export class RegisterSubscription {
       ...ids,
       externalId,
       subscriptionHash: await hashSubscription(request.body.subscription),
+      configHash,
     });
     return { status: 'registered', ...ids, externalId };
   }
