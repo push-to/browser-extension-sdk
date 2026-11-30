@@ -21,7 +21,9 @@ const NOTIFICATIONS = 'notifications';
  * Sent by `requestNotificationPermission()` (src/page.ts, which repeats the
  * string so as not to import this file) after a grant. Chrome does not
  * document that `permissions.onAdded` is delivered to the service worker;
- * this message is the second way the worker learns of the grant.
+ * this message is the second way the worker learns of the grant. The SDK's
+ * one `runtime.onMessage` listener receives it: see `PageBridge`
+ * (page-bridge.ts).
  */
 export const PERMISSION_GRANTED_MESSAGE = 'pushto:permission-granted';
 
@@ -109,20 +111,5 @@ export class PermissionWatcher {
         watcher.handlers.removed();
       }
     });
-    // Only the SDK's own message, and only from this extension. It always
-    // returns `undefined` and never answers, so the extension's own
-    // `onMessage` listeners and their response channels are unaffected.
-    chrome.runtime?.onMessage?.addListener(
-      (message: unknown, sender: chrome.runtime.MessageSender): undefined => {
-        if (
-          (message as { type?: unknown } | null)?.type ===
-            PERMISSION_GRANTED_MESSAGE &&
-          sender?.id === chrome.runtime.id
-        ) {
-          watcher.handlers.added();
-        }
-        return undefined;
-      },
-    );
   }
 }

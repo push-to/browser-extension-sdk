@@ -156,6 +156,12 @@ export function normalizePayload(
 /**
  * Reads back a persisted notification. An entry written by 0.0.x is the raw
  * legacy payload, so it goes through {@link normalizePayload}.
+ *
+ * The click target and the icon are checked again, by the rules a payload
+ * that has just arrived is held to: `chrome.storage.local` can be written
+ * by the extension's content scripts, so what is read back is not known to
+ * be what the SDK stored. One that fails the check is dropped, and the rest
+ * of the entry stays.
  */
 export function fromStored(raw: unknown): NormalizedNotification | undefined {
   if (
@@ -164,7 +170,16 @@ export function fromStored(raw: unknown): NormalizedNotification | undefined {
     typeof raw.id === 'string' &&
     typeof raw.title === 'string'
   ) {
-    return raw as unknown as NormalizedNotification;
+    return compact({
+      ...(raw as unknown as NormalizedNotification),
+      url: safeHttpUrl(raw.url),
+      // An entry with push-api's id came from push-api's payload, whose icon
+      // must be `https:`; the legacy payload's icon was any text.
+      icon:
+        raw.notificationId === undefined
+          ? text(raw.icon)
+          : urlWithProtocol(raw.icon, ['https:']),
+    });
   }
   return normalizePayload(raw);
 }

@@ -1,34 +1,14 @@
 import { API_VERSION_PATH, CORE_URL } from './constants';
+import { disabledError, PushToApiError } from './errors';
 import {
   FeedbackEvent,
   RegisterSubscriptionBody,
   SubscriptionOnlyBody,
 } from './types';
 
-/**
- * A failed push-api call. `code`, `message` and `details` come from the
- * `{ "error": { code, message, details? } }` body. Two codes are the SDK's
- * own: `network_error` (no response; `status` is 0) and `http_error` (a
- * response without that body).
- */
-export class PushToApiError extends Error {
-  public readonly status: number;
-  public readonly code: string;
-  public readonly details?: unknown;
-
-  constructor(init: {
-    status: number;
-    code: string;
-    message: string;
-    details?: unknown;
-  }) {
-    super(init.message);
-    this.name = 'PushToApiError';
-    this.status = init.status;
-    this.code = init.code;
-    this.details = init.details;
-  }
-}
+// The class lives in ./errors, which has no imports; it is exported from
+// here too for the modules that have always imported it from this one.
+export { PushToApiError };
 
 /**
  * The `/v1` root for a host: `override` if given, else the build-time host.
@@ -143,6 +123,11 @@ export class ApiClient {
     private readonly apiKey: string,
     /** Ends in `/v1`; see {@link resolveApiBaseUrl}. */
     public readonly baseUrl: string,
+    /**
+     * `false` for an SDK constructed with `enabled: false`: this client
+     * makes no request, whatever is called on it.
+     */
+    public readonly enabled: boolean = true,
   ) {}
 
   public async getVapidPublicKey(): Promise<string> {
@@ -227,6 +212,12 @@ export class ApiClient {
     path: string,
     options: { body?: unknown; keepalive?: boolean; retry?: boolean } = {},
   ): Promise<T | undefined> {
+    // The backstop of `enabled: false`. The callers answer without coming
+    // here, but "no request is made" must not rest on each of them doing so.
+    if (!this.enabled) {
+      throw disabledError(`${method} ${path}`);
+    }
+
     const init: RequestInit = {
       method,
       headers: {

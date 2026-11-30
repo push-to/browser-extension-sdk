@@ -105,9 +105,19 @@ describe('base URL', () => {
     expect(() => resolveApiBaseUrl('  ', '')).toThrow(/apiBaseUrl/);
     expect(() => resolveApiBaseUrl('not a url', '')).toThrow(/apiBaseUrl/);
     expect(() => resolveApiBaseUrl('ftp://x.test', '')).toThrow(/apiBaseUrl/);
-    expect(
-      () => new PushNotifications({ apiKey: 'k', apiBaseUrl: 'nope' }),
-    ).toThrow(/apiBaseUrl/);
+    // 1.2.0: the constructor no longer throws, it logs the error; see
+    // constructor.test.ts.
+    const logged: unknown[][] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => logged.push(args);
+    try {
+      expect(
+        () => new PushNotifications({ apiKey: 'k', apiBaseUrl: 'nope' }),
+      ).not.toThrow();
+    } finally {
+      console.error = originalError;
+    }
+    expect(String(logged[0][0])).toMatch(/apiBaseUrl/);
   });
 
   test('requests go to {apiBaseUrl}/v1 with the bearer key and a JSON content type', async () => {
@@ -169,6 +179,8 @@ describe('registration — POST /v1/subscriptions', () => {
       },
     });
     expect(Object.keys(env.storage['pt_registration']).sort()).toEqual([
+      // 1.2.0: the hash of the key, host and VAPID key it was made with.
+      'configHash',
       'endpointId',
       'externalId',
       'fingerprint',

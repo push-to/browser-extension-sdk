@@ -4,10 +4,14 @@ import { PushNotificationEvents } from './push-notification-events';
 const ALARM_PREFIX = 'pt-dismiss:';
 
 /**
- * Chrome clamps alarm delays below 30s (0.5 min) to 30s. For shorter dismiss
+ * The shortest delay an auto-dismiss alarm is set for. For shorter dismiss
  * times we run a precise `setTimeout` while the worker is alive and keep the
- * (clamped) alarm as a durability backstop in case the worker is terminated
- * before the timeout fires.
+ * alarm, set for this long, as a durability backstop in case the worker is
+ * terminated before the timeout fires.
+ *
+ * The floor is the SDK's own. It was written for a Chrome that raised a
+ * shorter alarm delay to 30 s itself; Chrome's `alarms` reference now states
+ * a limit of one second (and that Chrome may delay an alarm further).
  */
 const MIN_ALARM_DELAY_MS = 30_000;
 
@@ -70,9 +74,9 @@ export class Dismiss {
   }
 
   public async handleTimedAutoDismiss(notificationId: string, delayMs: number) {
-    // Durable backstop: survives worker termination. Sub-30s delays are clamped
-    // by Chrome, so schedule at the floor and let the setTimeout below handle
-    // the precise short-delay case while the worker is alive.
+    // Durable backstop: survives worker termination. A delay under 30 s is
+    // raised to that floor (see MIN_ALARM_DELAY_MS), and the setTimeout below
+    // handles the precise short-delay case while the worker is alive.
     await chrome.alarms.create(ALARM_PREFIX + notificationId, {
       delayInMinutes: Math.max(delayMs, MIN_ALARM_DELAY_MS) / 60_000,
     });

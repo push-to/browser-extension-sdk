@@ -1,12 +1,31 @@
 {
   "manifest_version": 3,
-  "name": "PushTo Wave 1 - Q5 real-device smoke",
-  "version": "0.0.1",
-  "description": "Throwaway harness for Phase 3 Wave 1 Q5 / AC1: real-device MV3 durability check using the actual built @push-to/chrome-extension SDK. Not published. Requires a real PushTo admin API key supplied by the tester -- never hardcode one here.",
+  "name": "PT smoke TEMPLATE: load build/<variant> instead (see STEPS.md)",
+  "version": "0.0.2",
+  "description": "Throwaway harness for checking @push-to/chrome-extension in a real Chrome. Not published. This file is the template make.mjs derives each build/<variant>/manifest.json from; this folder itself is not loadable.",
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["notifications", "alarms", "storage"],
-  "action": {}
+  "permissions": ["notifications", "alarms", "storage", "sidePanel"],
+  "action": {
+    "default_title": "PT smoke",
+    "default_popup": "popup.html"
+  },
+  "options_page": "options.html",
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://example.com/*"],
+      "js": ["content.js"]
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["vendor/page.js"],
+      "matches": ["https://example.com/*"]
+    }
+  ]
 }

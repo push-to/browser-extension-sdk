@@ -64,8 +64,12 @@ export class PushNotificationEvents {
     return true;
   }
 
-  /** Re-initialising the SDK swaps the client; the listeners stay as they are. */
-  public configure(api: ApiClient) {
+  /**
+   * Re-initialising the SDK swaps the client; the listeners stay as they are.
+   * Without a client nothing is reported: clicks and closes are still handled
+   * (the link is opened, the stored entry removed).
+   */
+  public configure(api?: ApiClient) {
     this.api = api;
   }
 

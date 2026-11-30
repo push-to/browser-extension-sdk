@@ -8,10 +8,13 @@
 
 import { ApiClient } from '../api-client';
 import { Dismiss } from '../dismiss';
+import { IdentitySource, RetryAlarm } from '../identity-source';
 import { PermissionWatcher } from '../notification-permission';
+import { PageBridge } from '../page-bridge';
 import { NotificationsState } from '../notifications-state';
 import { PushNotificationEvents } from '../push-notification-events';
 import { PushNotificationStorage } from '../push-notification-storage';
+import { PushNotifications } from '../pushto-chrome-extension';
 import { ReceiveNotification } from '../receive-notification';
 import { RegisterSubscription } from '../register-subscription';
 
@@ -80,6 +83,52 @@ export function vapidKey(fill: number) {
   return base64Url(bytes);
 }
 
+/**
+ * What `chrome.runtime.onMessage` gives as the sender of a message, by who
+ * sent it. An extension's own content script has the extension's id as
+ * well: only `origin` and `url` tell it from a page of the extension.
+ */
+export const SENDERS = {
+  /** A popup, an options page or a side panel: a page that is not in a tab. */
+  popup: {
+    id: 'ext-test-id',
+    url: 'chrome-extension://ext-test-id/popup.html',
+    origin: 'chrome-extension://ext-test-id',
+  },
+  /** An extension page opened in a tab. */
+  pageInTab: {
+    id: 'ext-test-id',
+    url: 'chrome-extension://ext-test-id/options.html?from=tab',
+    origin: 'chrome-extension://ext-test-id',
+    tab: { id: 7, url: 'chrome-extension://ext-test-id/options.html?from=tab' },
+    frameId: 0,
+  },
+  /** An offscreen document: no tab, and a `documentId`. */
+  offscreen: {
+    id: 'ext-test-id',
+    url: 'chrome-extension://ext-test-id/offscreen.html',
+    origin: 'chrome-extension://ext-test-id',
+    documentId: 'D0C',
+  },
+  /** A content script of this extension in a web page. */
+  contentScript: {
+    id: 'ext-test-id',
+    url: 'https://example.com/article',
+    origin: 'https://example.com',
+    tab: { id: 8, url: 'https://example.com/article' },
+    frameId: 0,
+  },
+  /** A page of another extension. */
+  otherExtension: {
+    id: 'another-extension-id',
+    url: 'chrome-extension://another-extension-id/popup.html',
+    origin: 'chrome-extension://another-extension-id',
+  },
+} as const;
+
+/** What `env.ask` resolves to when no listener answered the message. */
+export const NO_RESPONSE = Symbol('no response');
+
 export function installMocks() {
   const env = {
     storage: {} as Record<string, any>,
@@ -88,16 +137,34 @@ export function installMocks() {
     runtimeOnMessage: makeEvent(),
     /** Every `chrome.runtime.sendMessage` call. */
     sentMessages: [] as any[],
-    /** What `sendMessage` does when no listener exists: Chrome rejects. */
+    /**
+     * False is "nobody answers": no message reaches a listener, as when the
+     * worker has none. Chrome then rejects the promise form and calls the
+     * callback with `chrome.runtime.lastError` set.
+     */
     deliverMessages: true,
-    alarms: new Map<string, { delayInMinutes: number }>(),
+    /**
+     * Who `chrome.runtime.sendMessage` sends as: by default a page of this
+     * extension that is not in a tab (a popup). See `SENDERS`.
+     */
+    pageSender: SENDERS.popup as Record<string, unknown>,
+    /** `delayInMinutes` for the auto-dismiss alarms, `when` for `pt-retry`. */
+    alarms: new Map<
+      string,
+      { delayInMinutes?: number; when?: number; periodInMinutes?: number }
+    >(),
     /** Notifications on screen, with the options they were created with. */
     active: new Map<string, any>(),
     createCalls: [] as { id: string; options: any }[],
     /** Return a message to make `chrome.notifications.create` fail. */
     createError: (_options: any): string | undefined => undefined,
-    /** Set to make every `chrome.storage.local.set` reject. */
+    /** Set to make every `chrome.storage.local.set` and `remove` reject. */
     storageSetError: undefined as string | undefined,
+    /**
+     * `chrome.storage.local` has no room left: every `set` rejects, and a
+     * `remove`, which frees room, still works.
+     */
+    storageFull: false,
     /** Set to false to model a worker that dies before clear()'s onClosed. */
     clearFiresOnClosed: true,
     fetchCalls: [] as FetchCall[],
@@ -125,6 +192,12 @@ export function installMocks() {
     manifest: { icons: undefined } as { icons?: Record<string, string> },
     subscription: null as any,
     subscribeCalls: [] as any[],
+    /**
+     * `pushManager.subscribe()` never answers, as when the push service
+     * cannot be reached. With `restartWorker()` this models a worker that
+     * Chrome stops in the middle of a registration.
+     */
+    pushSubscribeHangs: false,
     unsubscribeCalls: 0,
     notificationsOnClicked: makeEvent(),
     notificationsOnClosed: makeEvent(),
@@ -175,6 +248,27 @@ export function installMocks() {
       env.permissionsOnRemoved.listeners.forEach((l) =>
         l({ permissions: ['notifications'], origins: [] }),
       );
+    },
+    /**
+     * A popup or an options page: no `ServiceWorkerGlobalScope` and no
+     * `self.registration`. `chrome.*` is still there, as it is in a page.
+     */
+    outsideServiceWorker() {
+      delete (globalThis as any).ServiceWorkerGlobalScope;
+      delete (globalThis as any).self;
+    },
+    /** How many listeners of each kind the SDK has added. */
+    listenerCounts() {
+      return {
+        push: env.pushListeners.length,
+        notificationClicked: env.notificationsOnClicked.listeners.length,
+        notificationClosed: env.notificationsOnClosed.listeners.length,
+        alarm: env.alarmsOnAlarm.listeners.length,
+        actionClicked: env.actionOnClicked.listeners.length,
+        permissionAdded: env.permissionsOnAdded.listeners.length,
+        permissionRemoved: env.permissionsOnRemoved.listeners.length,
+        message: env.runtimeOnMessage.listeners.length,
+      };
     },
 
     feedback() {
@@ -240,28 +334,78 @@ export function installMocks() {
       }
     },
     /**
-     * A message as `chrome.runtime.onMessage` dispatches it. Resolves to
-     * what each listener returned, and whether any called `sendResponse`.
+     * A message as `chrome.runtime.onMessage` dispatches it. Gives what each
+     * listener returned, whether any called `sendResponse` before this
+     * returned, and every response so far (`responses` keeps filling: a
+     * listener that returned `true` answers later).
      */
     dispatchMessage(
       message: unknown,
-      /** `null`: a sender without an id. */
-      senderId: string | null = 'ext-test-id',
+      /**
+       * An id alone, `null` for a sender without one, or the whole sender;
+       * `env.pageSender` (a page of this extension) when left out.
+       */
+      sender?: string | null | Record<string, unknown>,
     ) {
-      let responded = false;
+      const responses: unknown[] = [];
+      const from =
+        sender === undefined
+          ? env.pageSender
+          : sender === null
+            ? {}
+            : typeof sender === 'string'
+              ? { id: sender }
+              : sender;
       const returned = env.runtimeOnMessage.listeners.map((l) =>
-        l(message, senderId === null ? {} : { id: senderId }, () => {
-          responded = true;
+        l(message, from, (response: unknown) => {
+          // chrome.runtime carries JSON.
+          responses.push(
+            response === undefined
+              ? undefined
+              : JSON.parse(JSON.stringify(response)),
+          );
         }),
       );
-      return { returned, responded };
+      return { returned, responded: responses.length > 0, responses };
+    },
+    /**
+     * `dispatchMessage`, awaited like the page awaits it: resolves to the
+     * first response, or to `NO_RESPONSE` when no listener answered and none
+     * kept the channel open by returning `true`.
+     */
+    async ask(
+      message: unknown,
+      /** As for `dispatchMessage`; `env.pageSender` when left out. */
+      sender?: string | null | Record<string, unknown>,
+    ): Promise<unknown> {
+      const { returned, responses }: { returned: any[]; responses: unknown[] } =
+        env.dispatchMessage(message, sender);
+      if (responses.length === 0 && !returned.includes(true)) {
+        return NO_RESPONSE;
+      }
+      for (
+        let waited = 0;
+        responses.length === 0 && waited < 2000;
+        waited += 2
+      ) {
+        await sleep(2);
+      }
+      return responses.length === 0 ? NO_RESPONSE : responses[0];
     },
     /** The user closes a notification: onClosed with no clear() before it. */
     userClose(id: string) {
       env.active.delete(id);
       env.notificationsOnClosed.listeners.forEach((l) => l(id, true));
     },
+    /**
+     * The alarm fires. One without a period fires once: Chrome has removed
+     * it by then, so a test that finds it afterwards is seeing one the SDK
+     * set again.
+     */
     fireAlarm(name: string) {
+      if (env.alarms.get(name)?.periodInMinutes === undefined) {
+        env.alarms.delete(name);
+      }
       env.alarmsOnAlarm.listeners.forEach((l) => l({ name }));
     },
   };
@@ -448,6 +592,9 @@ export function installMocks() {
           if (env.storageSetError) {
             throw new Error(env.storageSetError);
           }
+          if (env.storageFull) {
+            throw new Error('QUOTA_BYTES quota exceeded');
+          }
           // chrome.storage round-trips values through JSON.
           Object.assign(env.storage, JSON.parse(JSON.stringify(obj)));
         },
@@ -465,7 +612,14 @@ export function installMocks() {
       },
     },
     alarms: {
-      create: async (name: string, info: { delayInMinutes: number }) => {
+      create: async (
+        name: string,
+        info: {
+          delayInMinutes?: number;
+          when?: number;
+          periodInMinutes?: number;
+        },
+      ) => {
         env.alarms.set(name, info);
       },
       clear: async (name: string) => env.alarms.delete(name),
@@ -515,20 +669,48 @@ export function installMocks() {
         `chrome-extension://ext-test-id/${p.replace(/^\//, '')}`,
       getManifest: () => env.manifest,
       onMessage: env.runtimeOnMessage,
-      sendMessage: (message: unknown) => {
+      // Both forms, as in Chrome: with a callback nothing is returned, and a
+      // failure is `chrome.runtime.lastError` while the callback runs;
+      // without one a promise is returned. The message is sent as
+      // `env.pageSender`.
+      sendMessage: (message: unknown, callback?: (reply?: unknown) => void) => {
         env.sentMessages.push(message);
+        // The callback is always called later, never inside `sendMessage`.
+        const fail = (text: string) =>
+          queueMicrotask(() => {
+            chromeMock.runtime.lastError = { message: text };
+            try {
+              callback?.(undefined);
+            } finally {
+              chromeMock.runtime.lastError = undefined;
+            }
+          });
         if (
           !env.deliverMessages ||
           env.runtimeOnMessage.listeners.length === 0
         ) {
-          return Promise.reject(
-            new Error(
-              'Could not establish connection. Receiving end does not exist.',
-            ),
-          );
+          const text =
+            'Could not establish connection. Receiving end does not exist.';
+          if (callback) {
+            fail(text);
+            return undefined;
+          }
+          return Promise.reject(new Error(text));
         }
-        env.dispatchMessage(message);
-        return Promise.resolve(undefined);
+        if (!callback) {
+          env.dispatchMessage(message, env.pageSender);
+          return Promise.resolve(undefined);
+        }
+        void env.ask(message).then((reply) => {
+          if (reply === NO_RESPONSE) {
+            // What a listener that ignores the message (the SDK before
+            // 1.2.0) leaves the page with.
+            fail('The message port closed before a response was received.');
+          } else {
+            callback(reply);
+          }
+        });
+        return undefined;
       },
     },
   };
@@ -560,6 +742,9 @@ export function installMocks() {
         subscribe: async (options: any) => {
           failWithoutPermission();
           env.subscribeCalls.push(options);
+          if (env.pushSubscribeHangs) {
+            await new Promise<never>(() => undefined);
+          }
           const key = new Uint8Array(options.applicationServerKey);
           if (env.subscription) {
             if (sameKey(env.subscription.options.applicationServerKey, key)) {
@@ -609,6 +794,7 @@ const API_CLIENT_DEFAULTS = {
   maxRetries: ApiClient.maxRetries,
   timeoutMs: ApiClient.timeoutMs,
 };
+const IDENTITY_TIMEOUT_MS = IdentitySource.timeoutMs;
 
 /**
  * Resets every module's private static singleton so each test starts from a
@@ -623,6 +809,8 @@ export function resetSingletons() {
   (PushNotificationEvents as any).pushNotificationEvents = undefined;
   (ReceiveNotification as any).instance = undefined;
   (PermissionWatcher as any).instance = undefined;
+  (PageBridge as any).handlers = undefined;
+  (PageBridge as any).listening = false;
   ApiClient.maxRetries = API_CLIENT_DEFAULTS.maxRetries;
   // Not the production default: the tests do not wait out a real backoff.
   ApiClient.retryBaseDelayMs = 1;
@@ -633,4 +821,22 @@ export function resetSingletons() {
   // A registration a test left hanging must not hold up the next test's.
   (RegisterSubscription as any).queue = Promise.resolve();
   (ReceiveNotification as any).queue = Promise.resolve();
+  // The `identity` option (1.2.0). A new worker has asked nobody yet, has no
+  // `pt-retry` listener, and no instance: the timer an instance of the test
+  // before set for its registration at startup then does nothing.
+  IdentitySource.timeoutMs = IDENTITY_TIMEOUT_MS;
+  (IdentitySource as any).current = 0;
+  (RetryAlarm as any).handler = undefined;
+  (RetryAlarm as any).listening = false;
+  (RegisterSubscription as any).latestIdentityCall = undefined;
+  (RegisterSubscription as any).syncing = undefined;
+  (RegisterSubscription as any).attemptUnderWay = undefined;
+  (PushNotificationStorage as any).markersNotYetWritten = 0;
+  (PushNotificationStorage as any).memoryPending = false;
+  (PushNotificationStorage as any).optOutsNotYetQueued = 0;
+  (PushNotificationStorage as any).optedOutInQueue = undefined;
+  (PushNotificationStorage as any).optOutWrites = Promise.resolve();
+  (PushNotificationStorage as any).memoryRegistrationError = undefined;
+  (PushNotificationStorage as any).identityWrites = Promise.resolve();
+  (PushNotifications as any).latestInstance = undefined;
 }

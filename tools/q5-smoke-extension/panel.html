@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>PT smoke</title>
+    <style>
+      body {
+        font:
+          13px/1.4 system-ui,
+          sans-serif;
+        margin: 12px;
+        min-width: 460px;
+      }
+      h1 {
+        font-size: 15px;
+        margin: 0 0 4px;
+      }
+      h2 {
+        font-size: 13px;
+        margin: 14px 0 4px;
+      }
+      p {
+        margin: 4px 0;
+      }
+      pre {
+        font:
+          12px/1.35 ui-monospace,
+          Menlo,
+          monospace;
+        margin: 4px 0;
+        padding: 6px;
+        border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        max-height: 320px;
+        overflow: auto;
+      }
+      button {
+        font: inherit;
+        margin: 2px 4px 2px 0;
+      }
+      #summary {
+        font:
+          bold 14px/1.4 ui-monospace,
+          Menlo,
+          monospace;
+      }
+      .note {
+        opacity: 0.75;
+      }
+    </style>
+  </head>
+  <body>
+    <h1 id="title">PT smoke</h1>
+    <pre id="about"></pre>
+
+    <h2>getState() from this page</h2>
+    <p id="summary">not read yet</p>
+    <pre id="state"></pre>
+
+    <h2>Page API (@push-to/chrome-extension/page)</h2>
+    <div>
+      <button id="getState">getState()</button>
+      <button id="enableNotifications">enableNotifications()</button>
+      <button id="subscribe">subscribe()</button>
+      <button id="unsubscribe">unsubscribe()</button>
+      <button id="identityChanged">identityChanged()</button>
+      <button id="requestNotificationPermission">
+        requestNotificationPermission()
+      </button>
+    </div>
+
+    <h2>Harness</h2>
+    <div>
+      <button id="rawProbe">raw sendMessage probe</button>
+      <button id="removePermission">permissions.remove(notifications)</button>
+      <button id="openOptions">open the options page</button>
+      <button id="openSidePanel">open the side panel</button>
+      <button id="openExample">open example.com (content script)</button>
+    </div>
+
+    <h2>Log</h2>
+    <p class="note">
+      Written by the worker, every page of this extension and its content
+      script. Kept in chrome.storage.local: it survives a popup that closes and
+      a worker that stops.
+    </p>
+    <div>
+      <button id="copyRecord">copy the record</button>
+      <button id="clearLog">clear the log</button>
+      <span id="copied" class="note"></span>
+    </div>
+    <pre id="log"></pre>
+
+    <script type="module" src="panel.js"></script>
+  </body>
+</html>
