@@ -1,5 +1,5 @@
 import { API_VERSION_PATH, CORE_URL } from './constants';
-import { disabledError, PushToApiError } from './errors';
+import { disabledError, errorMessage, PushToApiError } from './errors';
 import {
   FeedbackEvent,
   RegisterSubscriptionBody,
@@ -249,7 +249,7 @@ export class ApiClient {
         lastError = new PushToApiError({
           status: 0,
           code: 'network_error',
-          message: `${method} ${path} failed: ${error instanceof Error ? error.message : String(error)}`,
+          message: `${method} ${path} failed: ${errorMessage(error)}`,
         });
         continue;
       }

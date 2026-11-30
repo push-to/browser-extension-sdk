@@ -1,7 +1,7 @@
 declare let self: ServiceWorkerGlobalScope;
 
 import { ApiClient, resolveApiBaseUrl } from './api-client';
-import { configurationError, PushToApiError } from './errors';
+import { configurationError, errorMessage, PushToApiError } from './errors';
 import { IdentityCallback, RetryAlarm } from './identity-source';
 import { PermissionWatcher } from './notification-permission';
 import { PageBridge } from './page-bridge';
@@ -81,10 +81,6 @@ function readOptions(options: PushSubscriptionOptions): Settings {
   };
 }
 
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 export class PushNotifications {
   /**
    * The instance constructed last in this worker: the one whose registration
@@ -142,7 +138,7 @@ export class PushNotifications {
       try {
         settings = readOptions(options);
       } catch (error) {
-        failure = configurationError(messageOf(error));
+        failure = configurationError(errorMessage(error));
       }
       // In a service worker the listeners are added whatever the options
       // were: a click on a notification an earlier worker showed is still
@@ -152,7 +148,7 @@ export class PushNotifications {
         this.addListeners(settings);
       } catch (error) {
         failure ??= configurationError(
-          `PushNotifications could not add its listeners: ${messageOf(error)}`,
+          `PushNotifications could not add its listeners: ${errorMessage(error)}`,
         );
         // The listeners that were added read the settings above. Once more,
         // for an instance that could not start; this also adds the ones the
@@ -559,7 +555,7 @@ export class PushNotifications {
       return chrome.runtime.getURL('/');
     } catch (error) {
       throw new Error(
-        `Failed to read the extension URL: ${error instanceof Error ? error.message : String(error)}. ` +
+        `Failed to read the extension URL: ${errorMessage(error)}. ` +
           'Make sure the Service Worker is properly installed and activated.',
       );
     }

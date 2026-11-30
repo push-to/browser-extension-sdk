@@ -75,9 +75,9 @@ export function formatLine({ t, from, text }) {
  * Makes the worker record every request it sends: the harness's answer to
  * "was a request made?" for the moments DevTools cannot show. The Network
  * panel of the worker's DevTools remains the reference. The caller gets what
- * the real `fetch` gave, once the line is logged: the response, or the same
- * error, which is still reported as unhandled when the caller does not
- * handle it.
+ * the real `fetch` gave, once the line has been handed to the logger: the
+ * response, or the same error, which is still reported as unhandled when the
+ * caller does not handle it.
  */
 export function recordFetches(say) {
   const realFetch = globalThis.fetch;

@@ -163,6 +163,24 @@ describe('the error class', () => {
       message: 'why',
     });
   });
+
+  test('errorMessage turns anything thrown into text, and never throws', () => {
+    const { errorMessage } = errorsModule;
+    const brokenMessage = new Error('hidden');
+    Object.defineProperty(brokenMessage, 'message', {
+      get() {
+        throw new Error('no message');
+      },
+    });
+    const CANNOT = 'a value that cannot be converted to a string';
+
+    expect(errorMessage(new RangeError('too far'))).toBe('too far');
+    expect(errorMessage('no session')).toBe('no session');
+    expect(errorMessage(42)).toBe('42');
+    expect(errorMessage(null)).toBe('null');
+    expect(errorMessage(Object.create(null))).toBe(CANNOT);
+    expect(errorMessage(brokenMessage)).toBe(CANNOT);
+  });
 });
 
 describe('outside a service worker (T34-A 1)', () => {
@@ -345,6 +363,28 @@ describe('the checks that are new in 1.2.0 (T34-A 3)', () => {
     expect(env.fetchCalls).toEqual([]);
     expect(env.pushManagerCalls).toBe(0);
     expect(env.storage).toEqual({});
+  });
+
+  test('an option whose getter throws a value without a prototype is a configuration error, not a throw', async () => {
+    // `String()` throws for this value: the text of the error cannot come
+    // from it.
+    const options = {
+      apiBaseUrl: API_BASE_URL,
+      get apiKey(): string {
+        throw Object.create(null);
+      },
+    };
+
+    let sdk!: PushNotifications;
+    expect(() => {
+      sdk = construct(options);
+    }).not.toThrow();
+
+    expect(errors.length).toBe(1);
+    const error = await expectEveryMethodRejects(sdk);
+    expect(error.message).toBe('a value that cannot be converted to a string');
+    expect(env.listenerCounts()).toEqual(ONE_SET_OF_LISTENERS);
+    expect(env.fetchCalls).toEqual([]);
   });
 
   test('`enabled` and `identity` left out, or `undefined`, are not errors', async () => {

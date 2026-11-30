@@ -35,6 +35,21 @@ export class PushToApiError extends Error {
 }
 
 /**
+ * What was thrown or rejected with, as text: the `message` of an `Error`, a
+ * string as it is, and anything else through `String`. Never throws, where
+ * `String` does for a value without a prototype (`Object.create(null)`) and
+ * an `Error` can have a `message` getter that throws: the code that asks is
+ * turning a failure into an error of its own, and must still get one.
+ */
+export function errorMessage(error: unknown): string {
+  try {
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return 'a value that cannot be converted to a string';
+  }
+}
+
+/**
  * The error of a `PushNotifications` instance that could not start: its
  * constructor logs it, and every method rejects with it. `message` says what
  * is wrong with the configuration.
@@ -148,7 +163,7 @@ export function serializeError(error: unknown): SerializedError {
   if (error instanceof Error) {
     return { name: error.name, message: error.message };
   }
-  return { name: 'Error', message: String(error) };
+  return { name: 'Error', message: errorMessage(error) };
 }
 
 /**

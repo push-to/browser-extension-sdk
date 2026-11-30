@@ -6,7 +6,12 @@
  * from a page of this extension.
  */
 
-import { PushToApiError, rebuildError, sdkUnavailable } from './lib/errors';
+import {
+  errorMessage,
+  PushToApiError,
+  rebuildError,
+  sdkUnavailable,
+} from './lib/errors';
 import type {
   PageCallMessage,
   PageMethod,
@@ -213,10 +218,7 @@ function callWorker<T>(method: PageMethod): Promise<T> {
     // Nothing listens, the listener there does not answer, or there is no
     // runtime to send with.
     (error: unknown) => {
-      throw noAnswer(
-        method,
-        error instanceof Error ? error.message : String(error),
-      );
+      throw noAnswer(method, errorMessage(error));
     },
   );
 }
@@ -256,7 +258,7 @@ function unavailable(error: unknown): UnavailableState {
           : typeof name === 'string'
             ? name
             : 'Error',
-      message: typeof message === 'string' ? message : String(error),
+      message: typeof message === 'string' ? message : errorMessage(error),
     },
   };
 }

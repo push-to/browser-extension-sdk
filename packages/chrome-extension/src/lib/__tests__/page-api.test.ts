@@ -418,6 +418,11 @@ describe('errors across the boundary (T34-E 2)', () => {
       name: 'Error',
       message: 'undefined',
     });
+    // `String()` throws for this one: the reply is still written.
+    expect(serializeError(Object.create(null))).toEqual({
+      name: 'Error',
+      message: 'a value that cannot be converted to a string',
+    });
 
     const range = rebuildError({ name: 'RangeError', message: 'too far' });
     expect(range).toBeInstanceOf(Error);

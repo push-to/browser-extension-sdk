@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { PushNotificationStorage } from '../push-notification-storage';
 import { PushNotifications } from '../pushto-chrome-extension';
 import { notificationStatus } from '../status';
+import { PushState } from '../types';
 import {
   API_BASE_URL,
   IDENTITY_SECRET,
@@ -366,7 +367,14 @@ describe('opt-out and permission (T34-C 5)', () => {
       return deliveryBlock.call(PushNotificationStorage);
     };
 
-    const state = await pushTo.getState();
+    let state: PushState;
+    try {
+      state = await pushTo.getState();
+    } finally {
+      // Also when getState() failed before it got there: later tests must
+      // not find the wrapper.
+      (PushNotificationStorage as any).deliveryBlock = deliveryBlock;
+    }
 
     expect(state.optedOut).toBe(false);
     expect(state.deliveryBlocked).toBe('opted_out');
