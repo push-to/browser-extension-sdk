@@ -287,8 +287,18 @@ describe('an invalid API base URL (T34-A 2)', () => {
     await expectEveryMethodRejects(sdk);
     expect(env.fetchCalls).toEqual([]);
 
-    // With the host back, the same options start.
-    construct({ apiKey: 'browser-key' });
+    // With a host, the same options start. The host is given here and not
+    // taken from the environment the tests run in: the release workflow runs
+    // them without `PUSHTO_CORE_URL`.
+    mock.module('../constants', () => ({
+      ...built,
+      CORE_URL: 'https://core.test',
+    }));
+    try {
+      construct({ apiKey: 'browser-key' });
+    } finally {
+      mock.module('../constants', () => built);
+    }
     expect(errors.length).toBe(1);
   });
 });
